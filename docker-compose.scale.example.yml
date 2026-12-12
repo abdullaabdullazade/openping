@@ -1,0 +1,143 @@
+# Media + antivirus scale-out example: two LiveKit SFU nodes sharing Redis,
+# two LiveKit Egress workers (huddle recording) and two ClamAV scanners.
+# A sketch of the production layout on one host; in production each LiveKit
+# node and each egress worker runs on its own VM. See README "Scaling huddles,
+# recording and antivirus" for the sizing table.
+#
+# Start (on its own):
+#   NODE_IP=<this host's LAN IP> docker compose -f docker-compose.scale.example.yml up -d
+# Then run the OpenPing server(s) with
+#   LIVEKIT_PUBLIC_URL=wss://livekit.acmecorp.local   (a TCP/HTTPS load balancer over both nodes' :7880)
+#   LIVEKIT_API_URL=http://<either node>:7880
+#   HUDDLE_RECORDING=s3                            (workers on other hosts can't share a folder)
+#   CLAMAV_ADDR=<host>:3311,<host>:3312            (round-robin + failover)
+#   CLAMAV_REQUIRED=true
+#
+# How it scales:
+# - LiveKit: every node registers in Redis; a room lives on one node and
+#   clients may connect to any node (the signal connection is relayed to the
+#   room's node), so a plain load balancer in front works - no sticky
+#   sessions. Add nodes for more concurrent huddles; one room must fit on one
+#   node. Each node needs its own UDP port range reachable by clients
+#   (node_ip = the address clients can reach) and TURN for locked-down networks.
+# - Egress: workers pull recording jobs from Redis; each one takes a job only
+#   if it has CPU headroom (cpu_cost settings below), so adding workers adds
+#   recording capacity. A video (room composite) recording runs headless
+#   Chrome + an encoder: budget ~2-3 CPU cores and ~1 GB RAM per concurrent
+#   video recording; audio-only is a fraction of that.
+# - ClamAV: each clamd loads the full signature set (~1 GB RAM). The server
+#   spreads scans round-robin and skips a scanner that is down for
+#   CLAMAV_BACKOFF_SECS (default 15). StreamMaxLength must be >= UPLOAD_MAX_MB.
+
+x-livekit-node: &livekit-node
+  image: livekit/livekit-server:latest
+  restart: unless-stopped
+  depends_on: [redis]
+
+x-egress: &egress
+  image: livekit/egress:latest
+  restart: unless-stopped
+  depends_on: [redis, livekit-1]
+  # headless Chrome sandbox for video (room composite) recordings
+  cap_add: [SYS_ADMIN]
+  environment:
+    # egress reads its whole config from this variable
+    EGRESS_CONFIG_BODY: |
+      api_key: devkey
+      api_secret: openping-dev-secret-change-me-0123456789
+      ws_url: ws://livekit-1:7880
+      redis:
+        address: redis:6379
+      health_port: 9090
+      log_level: info
+      # a worker accepts a job only while it has this much CPU free
+      cpu_cost:
+        room_composite_cpu_cost: 3.0
+        audio_room_composite_cpu_cost: 1.0
+        track_cpu_cost: 1.0
+  volumes:
+    - ./server/data/recordings:/out
+
+x-clamav: &clamav
+  image: clamav/clamav:stable
+  restart: unless-stopped
+  environment:
+    # must be >= the server's UPLOAD_MAX_MB, or big uploads are refused
+    CLAMD_CONF_StreamMaxLength: 300M
+    CLAMD_CONF_MaxFileSize: 300M
+    CLAMD_CONF_MaxScanSize: 400M
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no --maxmemory 256mb
+
+  livekit-1:
+    <<: *livekit-node
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          port_range_start: 50200
+          port_range_end: 50299
+          use_external_ip: false
+          node_ip: ${NODE_IP:?set NODE_IP to an address clients can reach}
+        redis:
+          address: redis:6379
+        keys:
+          devkey: openping-dev-secret-change-me-0123456789
+        room:
+          empty_timeout: 60
+    ports:
+      - "4281:7880"
+      - "7891:7881"
+      - "50200-50299:50200-50299/udp"
+
+  livekit-2:
+    <<: *livekit-node
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7882
+          port_range_start: 50300
+          port_range_end: 50399
+          use_external_ip: false
+          node_ip: ${NODE_IP:?set NODE_IP to an address clients can reach}
+        redis:
+          address: redis:6379
+        keys:
+          devkey: openping-dev-secret-change-me-0123456789
+        room:
+          empty_timeout: 60
+    ports:
+      - "4282:7880"
+      - "7892:7882"
+      - "50300-50399:50300-50399/udp"
+
+  egress-1:
+    <<: *egress
+
+  egress-2:
+    <<: *egress
+
+  clamav-1:
+    <<: *clamav
+    ports:
+      - "3311:3310"
+    # each scanner keeps (and updates) its own signature copy
+    volumes:
+      - clamdb-1:/var/lib/clamav
+
+  clamav-2:
+    <<: *clamav
+    ports:
+      - "3312:3310"
+    volumes:
+      - clamdb-2:/var/lib/clamav
+
+volumes:
+  clamdb-1:
+  clamdb-2:

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenPing</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: grid; place-items: center;
+    background: #3f0e40; color: #fff;
+    font: 15px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+  .card { width: 380px; text-align: center; }
+  .logo {
+    width: 56px; height: 56px; margin: 0 auto 20px; border-radius: 14px;
+    background: #fff; color: #3f0e40; display: grid; place-items: center;
+    font-weight: 800; font-size: 26px;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; font-weight: 700; }
+  p { margin: 0; color: #e8d7e9; }
+  .server { font-size: 13px; color: #cdb4ce; margin-top: 4px; word-break: break-all; }
+  .spinner {
+    width: 22px; height: 22px; margin: 22px auto 0; border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.25); border-top-color: #fff;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .error { margin-top: 16px; color: #ffb4b4; font-size: 13px; min-height: 18px; }
+  .row { display: flex; gap: 8px; justify-content: center; margin-top: 18px; }
+  button {
+    border: 0; border-radius: 6px; padding: 8px 16px; font: inherit; font-weight: 600;
+    cursor: pointer; background: #fff; color: #3f0e40;
+  }
+  button.ghost { background: transparent; color: #fff; box-shadow: inset 0 0 0 1px rgba(255,255,255,.45); }
+  button:disabled { opacity: .6; cursor: default; }
+  form { margin-top: 18px; text-align: left; }
+  label { font-size: 13px; font-weight: 600; display: block; margin-bottom: 6px; }
+  input {
+    width: 100%; padding: 9px 11px; border-radius: 6px; border: 1px solid rgba(255,255,255,.35);
+    background: rgba(0,0,0,.2); color: #fff; font: inherit; user-select: text;
+  }
+  input:focus { outline: 2px solid #fff; outline-offset: 1px; }
+  .hint { font-size: 12px; color: #cdb4ce; margin-top: 6px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="logo">#</div>
+
+  <section id="connecting">
+    <h1 id="title">Connecting to OpenPing…</h1>
+    <p class="server" id="server"></p>
+    <div class="spinner" id="spinner"></div>
+    <div class="error" id="status"></div>
+    <div class="row">
+      <button id="retry" hidden>Try again now</button>
+      <button id="change" class="ghost">Change server</button>
+    </div>
+  </section>
+
+  <section id="edit" hidden>
+    <h1>Connect to your server</h1>
+    <p>Enter the address of your company's OpenPing.</p>
+    <form id="form">
+      <label for="url">Server address</label>
+      <input id="url" placeholder="chat.acmecorp.example" autocomplete="off" spellcheck="false" required>
+      <div class="hint" id="hint"></div>
+      <div class="error" id="formError"></div>
+      <div class="row">
+        <button type="button" id="cancel" class="ghost">Cancel</button>
+        <button type="submit" id="save">Connect</button>
+      </div>
+    </form>
+  </section>
+</main>
+<script>
+  const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  let server = null, timer = null, attempt = 0;
+
+  function show(section) {
+    $("connecting").hidden = section !== "connecting";
+    $("edit").hidden = section !== "edit";
+  }
+
+  // Try the server; while it's down retry with backoff (2s, 4s, … 15s).
+  async function connect() {
+    clearTimeout(timer);
+    $("retry").hidden = true;
+    $("spinner").hidden = false;
+    $("status").textContent = "";
+    try {
+      await invoke("connect_server", { url: server.url, save: false, back: params.get("back") });
+    } catch (e) {
+      attempt++;
+      const wait = Math.min(15, 2 ** Math.min(attempt, 4));
+      $("title").textContent = "Can't reach the server";
+      $("spinner").hidden = true;
+      $("retry").hidden = false;
+      let left = wait;
+      const tick = () => {
+        $("status").textContent = `${e}. Retrying in ${left}s…`;
+        if (left-- <= 0) return connect();
+        timer = setTimeout(tick, 1000);
+      };
+      tick();
+    }
+  }
+
+  function openEditor() {
+    clearTimeout(timer);
+    $("url").value = server ? server.url.replace(/\/$/, "") : "";
+    $("hint").textContent = server && server.source === "env"
+      ? "OPENPING_URL is set on this computer and takes priority." : "";
+    $("formError").textContent = "";
+    show("edit");
+    $("url").focus();
+    $("url").select();
+  }
+
+  $("retry").onclick = () => { attempt = 0; connect(); };
+  $("change").onclick = openEditor;
+  $("cancel").onclick = () => { show("connecting"); connect(); };
+  $("form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    $("save").disabled = true;
+    $("formError").textContent = "";
+    try {
+      await invoke("connect_server", { url: $("url").value, save: true, back: null });
+    } catch (e) {
+      $("formError").textContent = String(e);
+    } finally {
+      $("save").disabled = false;
+    }
+  };
+
+  // came back here from a server error page several times in a row (server
+  // up but still failing): wait longer between tries instead of bouncing
+  function bounceDelay() {
+    if (!params.has("offline")) return 0;
+    const now = Date.now();
+    let hits = [];
+    try { hits = JSON.parse(sessionStorage.getItem("bounces") || "[]"); } catch {}
+    hits = hits.filter((t) => now - t < 60000).concat(now);
+    try { sessionStorage.setItem("bounces", JSON.stringify(hits)); } catch {}
+    return hits.length >= 3 ? Math.min(30, 5 * (hits.length - 2)) : 0;
+  }
+
+  (async () => {
+    server = await invoke("get_server");
+    $("server").textContent = server.url.replace(/\/$/, "");
+    if (params.has("edit")) return openEditor();
+    if (params.has("offline")) $("title").textContent = "Reconnecting…";
+    const wait = bounceDelay();
+    if (wait) {
+      let left = wait;
+      $("spinner").hidden = false;
+      const tick = () => {
+        $("status").textContent = `The server is having trouble. Trying again in ${left}s…`;
+        if (left-- <= 0) return connect();
+        timer = setTimeout(tick, 1000);
+      };
+      return tick();
+    }
+    connect();
+  })();
+</script>
+</body>
+</html>

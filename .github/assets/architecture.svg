@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="900" height="300" fill="#ffffff"/>
+
+  <!-- nodes: one neutral style, distinguished by label only -->
+  <g font-size="14" font-weight="600" fill="#0f172a">
+    <rect x="30" y="40" width="150" height="50" rx="4" fill="#ffffff" stroke="#334155" stroke-width="1.5"/>
+    <text x="105" y="70" text-anchor="middle">browser</text>
+
+    <rect x="370" y="40" width="160" height="50" rx="4" fill="#ffffff" stroke="#334155" stroke-width="1.5"/>
+    <text x="450" y="70" text-anchor="middle">Rust server</text>
+
+    <rect x="710" y="40" width="160" height="50" rx="4" fill="#ffffff" stroke="#334155" stroke-width="1.5"/>
+    <text x="790" y="70" text-anchor="middle">PostgreSQL</text>
+
+    <rect x="710" y="200" width="160" height="50" rx="4" fill="#ffffff" stroke="#334155" stroke-width="1.5"/>
+    <text x="790" y="230" text-anchor="middle">LiveKit</text>
+  </g>
+
+  <!-- browser -> server : POST /api -->
+  <line x1="180" y1="65" x2="362" y2="65" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="270" y="55" text-anchor="middle" font-size="12" fill="#334155">POST /api</text>
+  <text x="270" y="82" text-anchor="middle" font-size="11" fill="#94a3b8">(Next.js rewrite)</text>
+
+  <!-- server -> postgres -->
+  <line x1="530" y1="65" x2="702" y2="65" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="616" y="55" text-anchor="middle" font-size="12" fill="#334155">query</text>
+
+  <!-- postgres -> server : LISTEN/NOTIFY -->
+  <path d="M790,90 C790,130 530,130 530,85" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="660" y="125" text-anchor="middle" font-size="12" fill="#334155">LISTEN / NOTIFY</text>
+  <text x="660" y="140" text-anchor="middle" font-size="11" fill="#94a3b8">(fan-out across server nodes)</text>
+
+  <!-- server -> browser : websocket invalidate -->
+  <path d="M370,85 C300,155 230,155 105,92" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="237" y="178" text-anchor="middle" font-size="12" fill="#334155">WebSocket: invalidate</text>
+  <text x="237" y="193" text-anchor="middle" font-size="11" fill="#94a3b8">client refetches affected queries</text>
+
+  <!-- browser -> livekit : webrtc audio, token issued by server -->
+  <path d="M130,90 C130,230 650,250 702,225" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <text x="420" y="268" text-anchor="middle" font-size="12" fill="#334155">WebRTC audio (huddles)</text>
+  <text x="420" y="283" text-anchor="middle" font-size="11" fill="#94a3b8">token issued by the Rust server</text>
+</svg>

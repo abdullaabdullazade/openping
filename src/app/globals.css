@@ -1,0 +1,203 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* shadcn/ui tokens (HSL triples, read by tailwind.config.ts). Light first,
+   then the overrides for <html class="dark">. */
+@layer base {
+  :root {
+    --radius: 0.5rem;
+    --background: 0 0% 100%;
+    --foreground: 222.2 84% 4.9%;
+    --card: var(--background);
+    --card-foreground: var(--foreground);
+    --popover: var(--background);
+    --popover-foreground: var(--foreground);
+    --primary: 222.2 47.4% 11.2%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: var(--primary);
+    --muted: var(--secondary);
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: var(--primary-foreground);
+    --border: 214.3 31.8% 91.4%;
+    --input: var(--border);
+    --ring: var(--foreground);
+  }
+
+  .dark {
+    --background: 222.2 84% 4.9%;
+    --foreground: 210 40% 98%;
+    --primary: 210 40% 98%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 217.2 32.6% 17.5%;
+    --secondary-foreground: var(--foreground);
+    --muted-foreground: 215 20.2% 65.1%;
+    --accent-foreground: var(--foreground);
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: var(--foreground);
+    --border: var(--secondary);
+    --ring: 212.7 26.8% 83.9%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  /* A horizontal trackpad swipe must not navigate back (white page flash)
+     or rubber-band the whole app: Slack's window never moves. */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* Composer (Quill), styled like Slack's message box */
+.ql-toolbar {
+  border: none !important;
+  background-color: #f8f8f8 !important;
+}
+
+.ql-toolbar .ql-formats:not(:last-child) {
+  padding-right: 12px !important;
+  border-right: 1px solid #dcdcdc !important;
+}
+
+.ql-container {
+  height: unset !important;
+  border: none !important;
+  font-family: "Lato", sans-serif !important;
+}
+
+.ql-editor,
+.ql-editor:before {
+  font-family: "Lato", sans-serif !important;
+  font-size: 14px !important;
+  font-weight: 400 !important;
+}
+
+.ql-editor {
+  padding: 8px 12px !important;
+  line-height: 22px !important;
+  color: #1d1c1d !important;
+}
+
+/* placeholder */
+.ql-editor:before {
+  left: 12px !important;
+  color: #8d8d8d !important;
+  font-style: normal !important;
+  @apply truncate;
+}
+
+.ql-editor a {
+  color: #1264a3 !important;
+}
+
+.ql-editor a:hover {
+  text-decoration: underline !important;
+}
+
+/* read-only Quill used to render sent messages */
+.ql-renderer {
+  padding: 0 !important;
+}
+
+.messages-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #dcdcdc #f8f8f8;
+}
+
+/* Slack-style @mentions inside messages */
+.os-mention {
+  color: #1264a3;
+  background: rgba(29, 155, 209, 0.1);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.os-mention-me {
+  color: #1d1c1d;
+  background: rgba(242, 199, 68, 0.4);
+}
+.os-mention-user {
+  cursor: pointer;
+}
+.os-mention-user:hover {
+  text-decoration: underline;
+}
+
+/* ---- Slack-like motion ---------------------------------------------- */
+/* reaction chip "pop" when you add / someone adds a reaction */
+@keyframes os-pop { 0% { transform: scale(1); } 40% { transform: scale(1.22); } 100% { transform: scale(1); } }
+.os-pop { animation: os-pop 220ms cubic-bezier(0.2, 0.9, 0.3, 1.4); }
+
+/* message opened from search / a link: yellow highlight that fades out */
+@keyframes os-flash { 0%, 40% { background-color: #fdf5de; } 100% { background-color: transparent; } }
+.os-flash { animation: os-flash 2.4s ease-out; }
+
+/* loading skeleton shimmer */
+@keyframes os-shimmer { 0% { background-position: -400px 0; } 100% { background-position: 400px 0; } }
+.os-skeleton {
+  background: linear-gradient(90deg, #ececec 0px, #f6f6f6 120px, #ececec 240px);
+  background-size: 800px 100%;
+  animation: os-shimmer 1.3s linear infinite;
+  border-radius: 4px;
+}
+
+/* removed message: quick collapse, no red flash */
+@keyframes os-collapse { to { opacity: 0; transform: scaleY(0.6); } }
+.os-removing { animation: os-collapse 160ms ease-in forwards; transform-origin: top; }
+
+/* thin scrollbars that only show on hover, like Slack's sidebar */
+.os-scroll { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+.os-scroll:hover { scrollbar-color: rgba(255, 255, 255, 0.35) transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  .os-pop, .os-flash, .os-skeleton, .os-removing { animation: none !important; }
+}
+
+.os-edited { margin-left: 4px; font-size: 12px; color: #868686; white-space: nowrap; }
+
+/* Slack-style #channel links in messages */
+.ql-renderer a.os-channel {
+  color: #1264a3;
+  background: rgba(29, 155, 209, 0.1);
+  border-radius: 3px;
+  padding: 0 2px;
+  text-decoration: none;
+}
+.ql-renderer a.os-channel:hover {
+  background: rgba(29, 155, 209, 0.2);
+  text-decoration: underline;
+}
+
+/* workspace custom emoji inline in messages (Slack: 22px, sits on the text line) */
+.ql-renderer img.os-emoji {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  vertical-align: -5px;
+  margin: 0 1px;
+}
+/* a message that is only custom emoji: Slack shows them large */
+.ql-renderer img.os-emoji.os-emoji-jumbo {
+  width: 32px;
+  height: 32px;
+}
+
+/* huddle emoji reaction: rises over the person's tile and fades */
+@keyframes os-huddle-react {
+  0% { transform: translate(-50%, 20px) scale(0.6); opacity: 0; }
+  15% { transform: translate(-50%, 0) scale(1.15); opacity: 1; }
+  75% { opacity: 1; }
+  100% { transform: translate(-50%, -140px) scale(1); opacity: 0; }
+}
+.os-huddle-react { animation: os-huddle-react 3.2s ease-out forwards; }

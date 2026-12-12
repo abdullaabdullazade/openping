@@ -1,0 +1,49 @@
+[package]
+name = "openping-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+data-encoding = "2"
+dotenvy = "0.15"
+# federation: server-to-server request signatures
+ed25519-dalek = "2"
+flate2 = "1"
+futures = "0.3"
+hmac = "0.12"
+jsonwebtoken = "9"
+# AD / LDAP group sync (ldap:// and ldaps:// via rustls)
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+ring = "0.17"
+# SAML: XML parsing without DTDs (no XXE / entity expansion)
+roxmltree = "0.21"
+# LDAP_CA_FILE: trust your org's internal CA for ldaps:// / StartTLS
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json"] }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["full"] }
+# streaming file bodies (ReaderStream / StreamReader)
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v7"] }
+# compliance export archives
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "time"] }
+
+[profile.release]
+lto = "thin"

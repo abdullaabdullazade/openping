@@ -1,0 +1,67 @@
+{
+  "realm": "acmecorp",
+  "enabled": true,
+  "displayName": "Acmecorp",
+  "loginWithEmailAllowed": true,
+  "sslRequired": "external",
+  "clients": [
+    {
+      "clientId": "openping",
+      "name": "OpenPing",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "dev-openping-sso-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:4100/api/auth/oidc/callback", "http://localhost:4101/api/auth/oidc/callback"],
+      "webOrigins": ["http://localhost:4100", "http://localhost:4101"],
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    },
+    {
+      "clientId": "openping-saml",
+      "name": "OpenPing (SAML)",
+      "enabled": true,
+      "protocol": "saml",
+      "frontchannelLogout": true,
+      "redirectUris": ["http://localhost:4100/api/auth/saml/acs", "http://localhost:4101/api/auth/saml/acs", "http://localhost:4232/api/auth/saml/acs"],
+      "attributes": {
+        "saml.authnstatement": "true",
+        "saml.server.signature": "true",
+        "saml.assertion.signature": "true",
+        "saml.signature.algorithm": "RSA_SHA256",
+        "saml_signature_canonicalization_method": "http://www.w3.org/2001/10/xml-exc-c14n#",
+        "saml.client.signature": "false",
+        "saml.encrypt": "false",
+        "saml.force.post.binding": "true",
+        "saml_force_name_id_format": "true",
+        "saml_name_id_format": "persistent"
+      },
+      "protocolMappers": [
+        { "name": "email", "protocol": "saml", "protocolMapper": "saml-user-property-mapper", "config": { "user.attribute": "email", "attribute.name": "email", "friendly.name": "email", "attribute.nameformat": "Basic" } },
+        { "name": "givenName", "protocol": "saml", "protocolMapper": "saml-user-property-mapper", "config": { "user.attribute": "firstName", "attribute.name": "givenName", "friendly.name": "givenName", "attribute.nameformat": "Basic" } },
+        { "name": "surname", "protocol": "saml", "protocolMapper": "saml-user-property-mapper", "config": { "user.attribute": "lastName", "attribute.name": "surname", "friendly.name": "surname", "attribute.nameformat": "Basic" } }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "leyla",
+      "email": "leyla@openping.local",
+      "emailVerified": true,
+      "firstName": "Leyla",
+      "lastName": "Quliyeva",
+      "enabled": true,
+      "credentials": [{ "type": "password", "value": "demo1234", "temporary": false }]
+    },
+    {
+      "username": "demo",
+      "email": "demo@openping.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "İstifadəçi",
+      "enabled": true,
+      "credentials": [{ "type": "password", "value": "demo1234", "temporary": false }]
+    }
+  ]
+}

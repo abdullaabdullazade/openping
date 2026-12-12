@@ -1,0 +1,62 @@
+# Demo directory for the AD / LDAP group sync (docker compose --profile ldap).
+# Same people as the Keycloak demo realm (leyla, demo), plus kamran who never
+# signed in (the sync pre-provisions an SSO-only account for him).
+# Loaded only on the container's first start.
+
+dn: ou=people,dc=openping,dc=local
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,dc=openping,dc=local
+objectClass: organizationalUnit
+ou: groups
+
+dn: uid=demo,ou=people,dc=openping,dc=local
+objectClass: inetOrgPerson
+uid: demo
+cn: Demo
+sn: Istifadeci
+givenName: Demo
+displayName:: RGVtbyDEsHN0aWZhZMmZw6dp
+mail: demo@openping.local
+employeeType: staff
+
+dn: uid=leyla,ou=people,dc=openping,dc=local
+objectClass: inetOrgPerson
+uid: leyla
+cn: Leyla Quliyeva
+sn: Quliyeva
+givenName: Leyla
+displayName: Leyla Quliyeva
+mail: leyla@openping.local
+employeeType: staff
+
+dn: uid=kamran,ou=people,dc=openping,dc=local
+objectClass: inetOrgPerson
+uid: kamran
+cn: Kamran Aliyev
+sn: Aliyev
+givenName: Kamran
+displayName: Kamran Aliyev
+mail: kamran@openping.local
+employeeType: staff
+
+dn: cn=openping-users,ou=groups,dc=openping,dc=local
+objectClass: groupOfNames
+cn: openping-users
+description: Everyone who uses OpenPing
+member: uid=demo,ou=people,dc=openping,dc=local
+member: uid=leyla,ou=people,dc=openping,dc=local
+
+dn: cn=credit-dept,ou=groups,dc=openping,dc=local
+objectClass: groupOfNames
+cn: credit-dept
+description: Credit department
+member: uid=leyla,ou=people,dc=openping,dc=local
+member: uid=demo,ou=people,dc=openping,dc=local
+
+dn: cn=openping-admins,ou=groups,dc=openping,dc=local
+objectClass: groupOfNames
+cn: openping-admins
+description: OpenPing workspace admins
+member: uid=demo,ou=people,dc=openping,dc=local

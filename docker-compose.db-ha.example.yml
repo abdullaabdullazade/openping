@@ -1,0 +1,119 @@
+# Postgres HA example: a primary, a hot-standby streaming replica, and
+# PgBouncer (transaction pooling) in front of the primary.
+#
+# Start (on its own - it does not need docker-compose.yml):
+#   REPLICATION_PASSWORD=change-me docker compose -f docker-compose.db-ha.example.yml up -d
+# Then run the OpenPing server(s) with
+#   DATABASE_URL=postgres://openping:openping@localhost:4212/openping         (PgBouncer, pooled)
+#   DATABASE_DIRECT_URL=postgres://openping:openping@localhost:4213/openping  (primary, direct)
+# DATABASE_DIRECT_URL carries what a transaction pooler can't: the realtime
+# LISTEN/NOTIFY listener, session advisory locks (leader election, compliance
+# and LDAP sync locks) and the migration lock - a few connections per node.
+# Everything else goes through PgBouncer.
+#
+# Check replication:
+#   docker compose -f docker-compose.db-ha.example.yml exec pg-primary \
+#     psql -U openping -c "select client_addr, state, sync_state from pg_stat_replication"
+#
+# Failover is MANUAL in this example: promote the replica
+#   docker compose -f docker-compose.db-ha.example.yml exec -u postgres pg-replica pg_ctl promote -D /var/lib/postgresql/data
+# then point PgBouncer (DB_HOST) and DATABASE_DIRECT_URL at it. In production
+# use an automatic failover manager (Patroni with etcd/Consul, or your org's
+# managed Postgres cluster) and a virtual IP / DNS name that follows the
+# primary, so neither URL changes. Use synchronous_standby_names for zero
+# data loss on failover (commits wait for the replica) if the latency is
+# acceptable.
+
+x-pg-env: &pg-env
+  POSTGRES_DB: openping
+  POSTGRES_USER: openping
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openping}
+
+services:
+  pg-primary:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      <<: *pg-env
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      # a few hundred app connections arrive via PgBouncer; direct ones are few
+      - -c
+      - max_connections=300
+    ports:
+      - "4213:5432"
+    volumes:
+      - pg-primary:/var/lib/postgresql/data
+      - ./infra/postgres/primary-replication.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openping -d openping"]
+      interval: 2s
+      retries: 30
+
+  pg-replica:
+    image: postgres:17
+    restart: unless-stopped
+    user: postgres
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+    # first start: clone the primary (pg_basebackup -R writes standby.signal
+    # and primary_conninfo), then run as a read-only hot standby
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then
+          until pg_basebackup -h pg-primary -U replicator -D /var/lib/postgresql/data -X stream -R -S replica1; do
+            echo "waiting for the primary"; sleep 2
+          done
+          chmod 0700 /var/lib/postgresql/data
+        fi
+        exec postgres -c hot_standby=on -c max_connections=300
+    ports:
+      - "4214:5432"
+    volumes:
+      - pg-replica:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openping -d openping"]
+      interval: 2s
+      retries: 60
+
+  pgbouncer:
+    # PgBouncer >= 1.21: max_prepared_statements lets sqlx's prepared
+    # statements work in transaction pooling mode
+    image: edoburu/pgbouncer:v1.26.1-p0
+    restart: unless-stopped
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://openping:${POSTGRES_PASSWORD:-openping}@pg-primary:5432/openping
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_PREPARED_STATEMENTS: "200"
+      # client side: every node's pool (20 each by default) + headroom
+      MAX_CLIENT_CONN: "2000"
+      # server side: real Postgres connections per (user, database)
+      DEFAULT_POOL_SIZE: "40"
+      RESERVE_POOL_SIZE: "10"
+      SERVER_RESET_QUERY: DISCARD ALL
+      ADMIN_USERS: openping
+    ports:
+      - "4212:5432"
+
+volumes:
+  pg-primary:
+  pg-replica:

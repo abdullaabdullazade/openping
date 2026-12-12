@@ -1,0 +1,25 @@
+# Production LiveKit for OpenPing huddles (copy to livekit.yaml on the server).
+# Keys come from your secret store; never commit real ones.
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  # the address branch offices / VPN clients reach this host on
+  use_external_ip: false
+  node_ip: 10.0.0.20
+# TURN: relays media for people behind strict firewalls.
+# TLS TURN on 443 gets through almost any corporate proxy.
+turn:
+  enabled: true
+  domain: turn.chat.acmecorp.local
+  tls_port: 443          # terminate TLS here (cert below) or on a L4 load balancer
+  udp_port: 3478
+  cert_file: /etc/livekit/turn.crt
+  key_file: /etc/livekit/turn.key
+keys:
+  openping: ${LIVEKIT_API_SECRET}
+room:
+  empty_timeout: 60
+logging:
+  level: info

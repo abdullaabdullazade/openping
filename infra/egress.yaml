@@ -1,0 +1,12 @@
+# LiveKit Egress (huddle recording), compose profile "recording".
+# Keys must match infra/livekit-recording.yaml. Production: keys from a secret store.
+api_key: devkey
+api_secret: openping-dev-secret-change-me-0123456789
+# egress shares the livekit container's network (node_ip 127.0.0.1 must reach the SFU)
+ws_url: ws://localhost:7880
+redis:
+  address: redis:6379
+log_level: info
+# recordings are written to /out (shared with the OpenPing server, which
+# moves them into file storage and posts them in the huddle's channel)
+health_port: 9090

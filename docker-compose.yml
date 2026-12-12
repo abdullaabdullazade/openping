@@ -1,0 +1,174 @@
+# Local infrastructure for OpenPing. Everything runs on-prem; nothing calls the cloud.
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: openping
+      POSTGRES_USER: openping
+      POSTGRES_PASSWORD: openping
+    ports:
+      - "4210:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openping"]
+      interval: 2s
+      retries: 30
+
+  # Connection pooler in front of Postgres (transaction pooling). Start with:
+  #   docker compose --profile pgbouncer up -d
+  # then run the server with
+  #   DATABASE_URL=postgres://openping:openping@localhost:4211/openping
+  #   DATABASE_DIRECT_URL=postgres://openping:openping@localhost:4210/openping
+  # (LISTEN/NOTIFY and session advisory locks bypass the pooler). PgBouncer
+  # >= 1.21 with max_prepared_statements is required for sqlx's prepared
+  # statements in transaction mode. See README "Postgres HA".
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0
+    restart: unless-stopped
+    profiles: ["pgbouncer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://openping:openping@postgres:5432/openping
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_PREPARED_STATEMENTS: "200"
+      MAX_CLIENT_CONN: "2000"
+      DEFAULT_POOL_SIZE: "40"
+      SERVER_RESET_QUERY: DISCARD ALL
+      ADMIN_USERS: openping
+    ports:
+      - "4211:5432"
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    ports:
+      - "4280:7880"
+      - "7881:7881"
+      - "50100-50120:50100-50120/udp"
+      - "3478:3478/udp"
+    volumes:
+      # LIVEKIT_CONFIG=livekit-recording.yaml adds Redis for huddle recording
+      - ./infra/${LIVEKIT_CONFIG:-livekit.yaml}:/etc/livekit.yaml:ro
+
+  # Single sign-on for local testing (in production: your org's Keycloak / ADFS
+  # in front of Active Directory). Start with: docker compose --profile sso up -d
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    restart: unless-stopped
+    profiles: ["sso"]
+    command: start-dev --import-realm --http-port 8080
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "4290:8080"
+    volumes:
+      - ./infra/keycloak:/opt/keycloak/data/import:ro
+
+  # Antivirus for uploads. Start with: docker compose --profile av up -d
+  # then set CLAMAV_ADDR=localhost:3310 (first start downloads signatures, ~2 min)
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    profiles: ["av"]
+    ports:
+      - "3310:3310"
+    volumes:
+      - clamdb:/var/lib/clamav
+
+  # S3-compatible object storage for uploads (RustFS, Apache-2.0; any S3 API
+  # works - MinIO, Ceph RGW, NetApp StorageGRID). Start: docker compose --profile s3 up -d
+  # then S3_ENDPOINT=http://localhost:4300 S3_ACCESS_KEY=openping S3_SECRET_KEY=openping-dev-s3
+  # Console: http://localhost:4301
+  s3:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    profiles: ["s3"]
+    environment:
+      RUSTFS_ACCESS_KEY: openping
+      RUSTFS_SECRET_KEY: openping-dev-s3
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "4300:9000"
+      - "4301:9001"
+    volumes:
+      - s3data:/data
+
+  # Huddle recording (LiveKit Egress). Egress needs Redis, and LiveKit must use
+  # the same Redis, so start with the recording config:
+  #   LIVEKIT_CONFIG=livekit-recording.yaml docker compose --profile recording up -d
+  # and run the server with HUDDLE_RECORDING=local (recordings land in
+  # ./data/recordings, then move into file storage). See README "Huddle recording".
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    profiles: ["recording"]
+    command: redis-server --save "" --appendonly no --maxmemory 64mb
+
+  egress:
+    image: livekit/egress:latest
+    restart: unless-stopped
+    profiles: ["recording"]
+    depends_on: [redis, livekit]
+    # shares LiveKit's network: the SFU advertises node_ip 127.0.0.1
+    network_mode: "service:livekit"
+    # Chrome sandbox (only used for RECORDING_VIDEO=true)
+    cap_add: [SYS_ADMIN]
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ./infra/egress.yaml:/etc/egress.yaml:ro
+      - ./server/data/recordings:/out
+
+  # Directory for the AD / LDAP group sync demo (in production: the org's
+  # Active Directory). Start with: docker compose --profile ldap up -d
+  # Seed: infra/ldap/*.ldif (first start only). The sync binds as the
+  # read-only cn=openping-sync,dc=openping,dc=local - see README "Directory sync".
+  openldap:
+    image: osixia/openldap:1.5.0
+    restart: unless-stopped
+    profiles: ["ldap"]
+    command: --copy-service
+    environment:
+      LDAP_ORGANISATION: Acmecorp
+      LDAP_DOMAIN: openping.local
+      LDAP_ADMIN_PASSWORD: dev-ldap-admin
+      LDAP_READONLY_USER: "true"
+      LDAP_READONLY_USER_USERNAME: openping-sync
+      LDAP_READONLY_USER_PASSWORD: dev-ldap-sync
+    ports:
+      - "4389:389"
+    volumes:
+      - ./infra/ldap:/container/service/slapd/assets/config/bootstrap/ldif/custom:ro
+
+  # Optional search backend for message search. Start: docker compose --profile search up -d
+  # then OPENSEARCH_URL=http://localhost:4320 (see README "Search").
+  # DEVELOPMENT ONLY: the security plugin is off (no TLS, no auth). In production
+  # use the org's OpenSearch cluster with TLS + a dedicated user, and set
+  # OPENSEARCH_USERNAME / OPENSEARCH_PASSWORD / OPENSEARCH_CA_FILE.
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    restart: unless-stopped
+    profiles: ["search"]
+    environment:
+      discovery.type: single-node
+      bootstrap.memory_lock: "false"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ports:
+      - "4320:9200"
+    volumes:
+      - osdata:/usr/share/opensearch/data
+
+volumes:
+  pgdata:
+  s3data:
+  clamdb:
+  osdata:

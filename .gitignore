@@ -1,0 +1,32 @@
+# packages and build output
+/node_modules
+/.next/
+/.next-prod*
+/.next-test/
+/out/
+/build
+*.tsbuildinfo
+next-env.d.ts
+
+# secrets and local settings
+.env*.local
+/.env
+*.pem
+# ... except the synthetic SAML test certs (no real secret value, needed to run `cargo test saml`)
+!server/src/saml/testdata/*.crt.pem
+!server/src/saml/testdata/attacker.key.pem
+
+# logs, test leftovers, backups
+*.log
+lint.out
+/coverage
+/e2e/.dbg.png
+/backups/
+
+# OS / tooling noise
+.DS_Store
+.vercel
+
+# local IDE metadata
+/.openidea/
+/load-results/
