@@ -44,6 +44,7 @@ import { ADMIN_PERMISSIONS, usePermissions, type Permission } from "@/features/g
 import { RolesAdmin } from "@/features/governance/roles-admin";
 import { BannerAdmin, TermsAdmin } from "@/features/governance/policy-admin";
 import { FederationAdmin } from "@/features/federation/components/federation-admin";
+import { useResetPassword } from "./reset-password";
 
 type Tab = "members" | "security" | "classification" | "retention" | "apps" | "export" | "audit" | "roles" | "terms" | "banner" | "federation" | "directory";
 
@@ -207,6 +208,8 @@ function MembersTab({ workspaceId, myId }: { workspaceId: Id<"workspaces">; myId
   const update = useMutation(api.members.update);
   const remove = useMutation(api.members.remove);
   const signOutMember = useMutation(api.admin.signOutMember);
+  const { resetPassword, dialogs } = useResetPassword(workspaceId);
+  const amAdmin = data?.some((m) => m._id === myId && m.role === "admin");
   const { can } = usePermissions(workspaceId);
   const [q, setQ] = useState("");
   const [ConfirmDialog, confirm] = useConfirm("Remove from workspace?", "They lose access to all channels and conversations here.");
@@ -234,6 +237,7 @@ function MembersTab({ workspaceId, myId }: { workspaceId: Id<"workspaces">; myId
   return (
     <div className="px-5 py-3">
       <ConfirmDialog />
+      {dialogs}
       <div className="mb-3 flex items-center gap-3">
         <SearchBox value={q} onChange={setQ} placeholder="Search by name or email" />
         <span className="ml-auto text-sm text-[#616061]">
@@ -279,6 +283,15 @@ function MembersTab({ workspaceId, myId }: { workspaceId: Id<"workspaces">; myId
                   </select>
                 </td>
                 <td className="whitespace-nowrap py-2 text-right">
+                  {!isMe && amAdmin && (
+                    <button
+                      onClick={() => void resetPassword(m)}
+                      aria-label={`Reset password of ${m.user.name}`}
+                      className="rounded-md px-2 py-1 text-[13px] font-bold text-[#1264a3] hover:bg-[#f8f8f8]"
+                    >
+                      Reset password
+                    </button>
+                  )}
                   {!isMe && can("manage_security") && (
                     <button
                       onClick={() =>
@@ -890,6 +903,8 @@ const LABELS: Record<string, string> = {
   "admin.setHuddleRecording": "Changed the huddle recording policy",
   "admin.setSessionPolicy": "Changed session settings",
   "admin.signOutMember": "Signed someone out everywhere",
+  "admin.resetPassword": "Reset someone's password",
+  "auth.password_changed": "Chose a new password",
   "auth.signout_others": "Signed out of all other sessions",
   "admin.classificationSave": "Saved a classification label",
   "admin.classificationRemove": "Deleted a classification label",

@@ -3,6 +3,7 @@
 import * as React from "react"
 import * as AvatarPrimitive from "@radix-ui/react-avatar"
 
+import { smallPicture } from "@/lib/picture"
 import { cn } from "@/lib/utils"
 
 const Avatar = React.forwardRef<
@@ -22,10 +23,11 @@ Avatar.displayName = AvatarPrimitive.Root.displayName
 
 const AvatarImage = React.forwardRef<
   React.ElementRef<typeof AvatarPrimitive.Image>,
-  React.ComponentPropsWithoutRef<typeof AvatarPrimitive.Image>
->(({ className, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof AvatarPrimitive.Image> & { large?: boolean }
+>(({ className, src, large, ...props }, ref) => (
   <AvatarPrimitive.Image
     ref={ref}
+    src={typeof src === "string" ? smallPicture(src, large ? 720 : 128) : src}
     className={cn("aspect-square h-full w-full object-cover", className)}
     {...props}
   />

@@ -13,8 +13,13 @@ type PasswordParams = {
   email: string;
   password: string;
   name?: string;
+  /** instead of a temporary password from an administrator */
+  newPassword?: string;
   flow: "signIn" | "signUp";
 };
+
+/** What the sign-in card does next: nothing, ask for a code, ask for a new password. */
+type SignInResult = { signingIn: boolean; mfaTicket?: string; newPasswordRequired?: boolean };
 
 // ---- server mode -------------------------------------------------------------
 
@@ -45,12 +50,14 @@ function checkSession(attempt = 0) {
     });
 }
 
-async function remoteSignIn(params: PasswordParams): Promise<{ signingIn: boolean; mfaTicket?: string }> {
-  const r = await rpcAuth<{ mfaRequired?: boolean; ticket?: string }>(params.flow === "signUp" ? "signup" : "signin", {
+async function remoteSignIn(params: PasswordParams): Promise<SignInResult> {
+  const r = await rpcAuth<{ mfaRequired?: boolean; ticket?: string; newPasswordRequired?: boolean }>(params.flow === "signUp" ? "signup" : "signin", {
     email: params.email,
     password: params.password,
     name: params.name ?? "",
+    newPassword: params.newPassword,
   });
+  if (r.newPasswordRequired) return { signingIn: false, newPasswordRequired: true };
   // 2FA on: the sign-in card asks for the code next
   if (r.mfaRequired && r.ticket) return { signingIn: false, mfaTicket: r.ticket };
   return finishSignIn();
@@ -69,10 +76,10 @@ function finishSignIn() {
   return { signingIn: true };
 }
 
-/** Ends every other session of this account; this browser stays signed in. */
 /** What still has to reach the server while the session is valid. */
 export const beforeSignOut = new Set<() => Promise<unknown> | undefined>();
 
+/** Ends every other session of this account; this browser stays signed in. */
 async function signOutOthers() {
   await rpcAuth("signout-others");
 }
@@ -116,7 +123,7 @@ async function mockSignIn(params: PasswordParams) {
 
 // ---- public API --------------------------------------------------------------
 
-async function signIn(provider: string, params?: PasswordParams): Promise<{ signingIn: boolean; mfaTicket?: string }> {
+async function signIn(provider: string, params?: PasswordParams): Promise<SignInResult> {
   if (provider !== "password" || !params) {
     throw new Error("Only email/password sign-in is enabled (no external OAuth).");
   }

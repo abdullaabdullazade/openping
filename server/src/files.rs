@@ -349,10 +349,17 @@ pub async fn upload(
     Ok(Json(json!({ "storageId": id })).into_response())
 }
 
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    /// a small version of a picture, this wide (thumbs.rs)
+    w: Option<u32>,
+}
+
 pub async fn download(
     State(st): State<AppState>,
     AuthUser(uid): AuthUser,
     Path(id): Path<String>,
+    Query(qs): Query<DownloadQuery>,
     req_headers: HeaderMap,
 ) -> ApiResult<Response> {
     if !valid_id(&id) {
@@ -361,8 +368,8 @@ pub async fn download(
     // Access: uploader; anyone sharing a workspace with someone using it as
     // their profile photo; members of a workspace using it as a custom emoji; or a member who can see a message that uses the file
     // (DM participants only; private channels: their members only).
-    let row: Option<(String, String)> = sqlx::query_as(
-        r#"SELECT f.content_type, f.name FROM files f
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        r#"SELECT f.content_type, f.name, f.size_bytes FROM files f
            WHERE f.id = $1 AND (
              f.user_id = $2 OR EXISTS (
                SELECT 1 FROM users owner
@@ -389,13 +396,16 @@ pub async fn download(
     .bind(&uid)
     .fetch_optional(&st.db)
     .await?;
-    let Some((ct, name)) = row else {
+    let Some((mut ct, name, size)) = row else {
         return Err(ApiError::NotFound("Not found".into()));
     };
-    // media players seek with Range requests (and need them to read a clip's
-    // length): only the asked-for bytes are read (an S3 Range GET / a seek)
-    let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(crate::storage::RangeSpec::parse);
-    let obj = st.cfg.storage.open(&id, range).await.map_err(ApiError::Internal)?.ok_or_else(|| ApiError::NotFound("Not found".into()))?;
+    let small = match qs.w {
+        Some(w) => crate::thumbs::small(&st.cfg.storage, &id, &ct, size, w).await,
+        None => None,
+    };
+    if let Some((small_ct, _)) = &small {
+        ct = small_ct.to_string();
+    }
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, ct.parse().unwrap());
     h.insert(header::CACHE_CONTROL, "private, max-age=86400".parse().unwrap());
@@ -413,6 +423,13 @@ pub async fn download(
     if let Ok(v) = disposition.parse() {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
+    if let Some((_, bytes)) = small {
+        return Ok((h, bytes).into_response());
+    }
+    // media players seek with Range requests (and need them to read a clip's
+    // length): only the asked-for bytes are read (an S3 Range GET / a seek)
+    let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(crate::storage::RangeSpec::parse);
+    let obj = st.cfg.storage.open(&id, range).await.map_err(ApiError::Internal)?.ok_or_else(|| ApiError::NotFound("Not found".into()))?;
     h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
     h.insert(header::CONTENT_LENGTH, obj.len().into());
     let status = match obj.range {

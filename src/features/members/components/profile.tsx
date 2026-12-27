@@ -137,7 +137,7 @@ export const Profile = ({ memberId, onClose }: ProfileProps) => {
       <Pane onClose={onClose}>
         <div className="flex flex-col items-center justify-center p-4">
           <Avatar className="size-full max-h-[256px] max-w-[256px]">
-            <AvatarImage src={user.image} />
+            <AvatarImage large src={user.image} />
             <AvatarFallback className="aspect-square text-4xl">{user.name?.[0] ?? "M"}</AvatarFallback>
           </Avatar>
         </div>

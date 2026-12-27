@@ -9,6 +9,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Headphones, MessageSquare, Mic, MicOff, MonitorUp, PhoneOff, Pin, PinOff, SendHorizontal, Smile, Video, VideoOff, X } from "lucide-react";
 
+import { smallPicture } from "@/lib/picture";
 import { cn } from "@/lib/utils";
 import { Hint } from "@/components/hint";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -91,7 +92,7 @@ function PersonTile({
         <VideoEl v={camera} cover />
       ) : p.user.image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={p.user.image} alt="" className={cn("rounded-full object-cover", small ? "size-12" : "size-24")} />
+        <img src={smallPicture(p.user.image, 720)} alt="" className={cn("rounded-full object-cover", small ? "size-12" : "size-24")} />
       ) : (
         <span
           className={cn("flex items-center justify-center rounded-full font-bold text-white", small ? "size-12 text-xl" : "size-24 text-4xl")}

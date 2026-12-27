@@ -1,4 +1,5 @@
 /* eslint-disable @next/next/no-img-element */
+import { smallPicture } from "@/lib/picture";
 import { Dialog, DialogContent, DialogTrigger } from "./ui/dialog";
 
 interface ThumbnailProps {
@@ -15,7 +16,7 @@ export const Thumbnail = ({ url }: ThumbnailProps) =>
     <Dialog>
       <DialogTrigger>
         <div className="relative my-2 max-w-[350px] cursor-zoom-in overflow-hidden rounded-lg border">
-          <Picture src={url} />
+          <Picture src={smallPicture(url, 720)} />
         </div>
       </DialogTrigger>
       <DialogContent className="max-w-[650px] border-none bg-transparent p-0 shadow-none">

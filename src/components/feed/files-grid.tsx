@@ -12,6 +12,7 @@ import { formatWhen, messageHref } from "@/components/feed/message-card";
 import { fileKind, formatSize } from "@/components/file-card";
 import { useFiles } from "@/features/extra/api";
 import type { Id } from "@/lib/backend/types";
+import { smallPicture } from "@/lib/picture";
 import { cn } from "@/lib/utils";
 
 type Item = { name: string; contentType: string; isImage?: boolean };
@@ -107,7 +108,7 @@ export const FilesGrid = ({ workspaceId, channelId }: { workspaceId: Id<"workspa
               >
                 {isImage(f) ? (
                   // eslint-disable-next-line @next/next/no-img-element
-                  <img src={f.url} alt={f.name} className="h-36 w-full bg-gray-100 object-cover" />
+                  <img src={smallPicture(f.url, 720)} alt={f.name} loading="lazy" className="h-36 w-full bg-gray-100 object-cover" />
                 ) : (
                   <div className="flex h-36 w-full flex-col items-center justify-center gap-2 bg-[#f8f8f8]">
                     <span

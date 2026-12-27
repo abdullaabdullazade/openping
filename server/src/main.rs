@@ -29,6 +29,7 @@ mod seed;
 mod siem;
 mod sso;
 mod storage;
+mod thumbs;
 mod unfurl;
 mod util;
 mod webhooks;

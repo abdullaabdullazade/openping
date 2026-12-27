@@ -1026,6 +1026,8 @@ const admin = {
     (_args: { workspaceId: Id<"workspaces">; sessionHours: number | null; ipAllowlist: string[] }): boolean => serverOnly()
   ),
   /** ends every session of that person (they sign in again) */
+  /** a temporary password, returned once */
+  resetPassword: mutation((_args: { workspaceId: Id<"workspaces">; memberId: Id<"members"> }): { password: string } => serverOnly()),
   signOutMember: mutation((_args: { workspaceId: Id<"workspaces">; memberId: Id<"members"> }): boolean => serverOnly()),
   classificationSave: mutation(
     (_args: { workspaceId: Id<"workspaces">; id?: string; name: string; color: string; description?: string }): string => serverOnly()

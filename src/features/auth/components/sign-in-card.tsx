@@ -25,6 +25,8 @@ export const SignInCard = ({ setState }: SignInCardProps) => {
   // set once the password checks out and a second factor is required
   const [mfaTicket, setMfaTicket] = useState<string | null>(null);
   const [code, setCode] = useState("");
+  // signed in with a temporary password: choose a new one (null = not asked)
+  const [newPassword, setNewPassword] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // the OIDC callback bounces back here with ?sso_error=... on failure
   const [error, setError] = useState(() => queryParam("sso_error") ?? "");
@@ -56,8 +58,9 @@ export const SignInCard = ({ setState }: SignInCardProps) => {
   const submitPassword = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     run(() =>
-      signIn("password", { email, password, flow: "signIn" })
+      signIn("password", { email, password, flow: "signIn", newPassword: newPassword ?? undefined })
         .then((res) => {
+          if (res?.newPasswordRequired) setNewPassword("");
           if (res?.mfaTicket) setMfaTicket(res.mfaTicket);
         })
         .catch((err: Error) => setError(err?.message || "Invalid email or password"))
@@ -78,6 +81,8 @@ export const SignInCard = ({ setState }: SignInCardProps) => {
 
   const startOver = () => {
     setMfaTicket(null);
+    setNewPassword(null);
+    setPassword("");
     setCode("");
     setError("");
   };
@@ -107,6 +112,33 @@ export const SignInCard = ({ setState }: SignInCardProps) => {
         <p className="mt-4 text-center text-[15px] text-[#616061]">
           Lost your phone? Enter one of your recovery codes instead.
         </p>
+        <AuthSwitch text="Not you?" action="Start over" onClick={startOver} />
+      </div>
+    );
+  }
+
+  if (newPassword !== null) {
+    return (
+      <div>
+        <AuthHeading title="Choose a new password" subtitle="You signed in with a temporary password. Pick your own to continue." />
+        <AuthError message={error} />
+        <form className="space-y-3" onSubmit={submitPassword}>
+          <AuthInput
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            disabled={busy}
+            placeholder="At least 8 characters"
+            aria-label="New password"
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            autoFocus
+            required
+          />
+          <AuthButton type="submit" disabled={busy}>
+            Save and sign in
+          </AuthButton>
+        </form>
         <AuthSwitch text="Not you?" action="Start over" onClick={startOver} />
       </div>
     );
@@ -169,6 +201,7 @@ export const SignInCard = ({ setState }: SignInCardProps) => {
               Sign In With Email
             </AuthButton>
           </form>
+          <p className="mt-4 text-center text-[15px] text-[#616061]">Forgot your password? Ask a workspace admin to reset it.</p>
           <AuthSwitch text="New to OpenPing?" action="Create an account" onClick={() => setState("signUp")} />
         </>
       )}

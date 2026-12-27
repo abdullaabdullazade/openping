@@ -390,6 +390,27 @@ cluster with a dedicated user that may only write/read this index.
 - Test: `STOP_OPENSEARCH=1 node e2e/search.mjs` against a server with
   `OPENSEARCH_URL` set.
 
+## Forgotten passwords
+
+OpenPing sends no e-mail; a Workspace Admin resets the password in admin
+console › Members › *Reset password*. That signs the person out everywhere and
+shows a temporary password once. It is valid for 24 hours and only lets them
+choose a new one; two-factor authentication stays on, and the reset is in the
+audit log. An account is shared by all workspaces, so the admin must be an
+admin of every workspace the person is in. SSO accounts are reset in the
+identity provider. If the only admin is locked out, another account can be made
+admin in the database: `UPDATE members SET role = 'admin' WHERE id = '...'`.
+
+## Pictures and security headers
+
+Chats and avatars load small versions of uploaded pictures, made on first use
+and stored beside the originals as `<file id>_w128` / `_w720`. They can be
+deleted at any time; they are made again when needed.
+
+The web app sends a Content-Security-Policy and forbids framing
+(`next.config.mjs`). Turn on Strict-Transport-Security in the proxy once HTTPS
+works (commented line in `infra/nginx-ha.conf`).
+
 ## Roles & permissions, terms of service, announcement banner
 
 No configuration needed; everything is set in the admin console and is off

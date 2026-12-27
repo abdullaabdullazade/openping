@@ -17,6 +17,8 @@ ed25519-dalek = "2"
 flate2 = "1"
 futures = "0.3"
 hmac = "0.12"
+# small versions of uploaded pictures
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jsonwebtoken = "9"
 # AD / LDAP group sync (ldap:// and ldaps:// via rustls)
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }

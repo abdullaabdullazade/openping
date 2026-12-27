@@ -67,7 +67,7 @@ const PeoplePage = () => {
             className="border rounded-lg overflow-hidden hover:shadow-md transition"
           >
             <Avatar className="w-full h-40 rounded-none">
-              <AvatarImage src={m.user.image} className="object-cover" />
+              <AvatarImage large src={m.user.image} className="object-cover" />
               <AvatarFallback className="rounded-none text-5xl">{m.user.name?.charAt(0).toUpperCase()}</AvatarFallback>
             </Avatar>
             <div className="p-3">

@@ -2452,6 +2452,39 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             c.st.hub.sessions_changed(c.db).await;
             m(true, &a.workspace_id)
         }
+        // someone forgot their password: a temporary one, shown to the admin once
+        "admin.resetPassword" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A { workspace_id: String, member_id: String }
+            let a: A = args(a)?;
+            let me = c.require_admin(&a.workspace_id).await?;
+            let target: Option<(String, String)> = sqlx::query_as(
+                "SELECT u.id, u.password_hash FROM members m JOIN users u ON u.id = m.user_id WHERE m.id = $1 AND m.workspace_id = $2",
+            )
+            .bind(&a.member_id).bind(&a.workspace_id).fetch_optional(c.db).await?;
+            let Some((target, hash)) = target else { return Err(ApiError::NotFound("Member not found".into())) };
+            if target == me.user_id {
+                return Err(bad("You can't reset your own password here"));
+            }
+            if hash.starts_with('!') || crate::auth::sso_only(c.st) {
+                return Err(bad("This account signs in with single sign-on. Reset the password there."));
+            }
+            // an account is the same in every workspace: an admin of one must
+            // not get into the others with it
+            let elsewhere: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM members t WHERE t.user_id = $1 AND NOT EXISTS (
+                   SELECT 1 FROM members x WHERE x.workspace_id = t.workspace_id AND x.user_id = $2 AND x.role = 'admin'))",
+            )
+            .bind(&target).bind(&me.user_id).fetch_one(c.db).await?;
+            if elsewhere {
+                return Err(ApiError::Forbidden("This person is also in a workspace you don't administer, so you can't reset their password".into()));
+            }
+            let password = crate::auth::set_temp_password(c.st, &target).await?;
+            // for the audit log; nobody has anything to refetch
+            let nothing = Change { ws: a.workspace_id.clone(), ..Default::default() };
+            scoped(json!({ "password": password }), &a.workspace_id, Some(nothing))
+        }
         "admin.signOutMember" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]

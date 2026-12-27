@@ -86,6 +86,12 @@ impl Failures {
         e.1 += 1;
     }
 
+    /// Sign-in attempts at one account, from every address.
+    fn clear_account(&self, email: &str) {
+        let (each, all) = (format!("{email} "), format!("email {email}"));
+        self.0.lock().expect("failures lock").retain(|k, _| !k.starts_with(&each) && *k != all);
+    }
+
     pub(crate) fn clear(&self, key: &str) {
         self.0.lock().expect("failures lock").remove(key);
     }
@@ -236,9 +242,12 @@ pub struct SignUp {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SignIn {
     email: String,
     password: String,
+    /// replaces a temporary password (`set_temp_password`)
+    new_password: Option<String>,
 }
 
 /// The caller's address. X-Forwarded-For / X-Real-IP are only believed when
@@ -282,6 +291,39 @@ fn client_ip(peer: IpAddr, forwarded: &[&str], real_ip: &[&str], trusted: impl F
     ip
 }
 
+fn check_new_password(pw: &str) -> ApiResult<()> {
+    if pw.len() < 8 {
+        return Err(ApiError::BadRequest("Password must be at least 8 characters".into()));
+    }
+    Ok(())
+}
+
+const TEMP_PASSWORD_MS: i64 = 24 * 3600 * 1000;
+
+/// Give an account a temporary password (returned once, never stored) and end
+/// its sessions. Two-factor authentication stays on.
+pub async fn set_temp_password(state: &AppState, uid: &str) -> ApiResult<String> {
+    use rand::seq::SliceRandom;
+    // no characters that look alike: it is read out or typed from paper
+    const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let word = || (0..5).filter_map(|_| LETTERS.choose(&mut OsRng)).map(|b| *b as char).collect::<String>();
+    let password = format!("{}-{}-{}", word(), word(), word());
+    let plain = password.clone();
+    let hash = argon(move || hash_password(&plain)).await??;
+    let email: String =
+        sqlx::query_scalar("UPDATE users SET password_hash = $2, temp_password_until = $3, sessions_valid_after = $4 WHERE id = $1 RETURNING email")
+            .bind(uid)
+            .bind(hash)
+            .bind(now_ms() + TEMP_PASSWORD_MS)
+            .bind(now_ms() / 1000 + 1)
+            .fetch_one(&state.db)
+            .await?;
+    state.hub.sessions_changed(&state.db).await;
+    // whoever forgot it has probably run out of attempts
+    SIGNIN_FAILURES.clear_account(&email);
+    Ok(password)
+}
+
 pub async fn signup(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -295,9 +337,7 @@ pub async fn signup(
     if !email.contains('@') {
         return Err(ApiError::BadRequest("Invalid email".into()));
     }
-    if body.password.len() < 8 {
-        return Err(ApiError::BadRequest("Password must be at least 8 characters".into()));
-    }
+    check_new_password(&body.password)?;
     let taken: Option<(String,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(&state.db)
@@ -344,13 +384,15 @@ pub async fn signin(
             .fetch_optional(&state.db)
             .await?;
     let known = row.as_ref().map(|r| r.0.clone());
+    let old_hash = row.as_ref().map(|r| r.1.clone());
     // an unknown address takes as long as a wrong password, so the answer's
     // timing doesn't tell which addresses have an account
     static NOBODY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password("").unwrap_or_default());
     let password = body.password;
+    let typed = password.clone();
     let id = argon(move || {
         let (id, hash) = row.unzip();
-        verify_password(&password, hash.as_deref().unwrap_or(&NOBODY)).then_some(id).flatten()
+        verify_password(&typed, hash.as_deref().unwrap_or(&NOBODY)).then_some(id).flatten()
     })
     .await?;
     let Some(id) = id else {
@@ -359,11 +401,36 @@ pub async fn signin(
         return Err(ApiError::BadRequest("Invalid email or password".into()));
     };
     SIGNIN_FAILURES.clear(&keys[0]);
-    // 2FA on: the password alone isn't enough; hand out a short ticket for the code step
-    let totp: Option<String> = sqlx::query_scalar("SELECT totp_secret FROM users WHERE id = $1")
+    let (totp, temp_until): (Option<String>, Option<i64>) = sqlx::query_as("SELECT totp_secret, temp_password_until FROM users WHERE id = $1")
         .bind(&id)
         .fetch_one(&state.db)
         .await?;
+    if let Some(until) = temp_until {
+        if until < now_ms() {
+            return Err(ApiError::BadRequest("This temporary password has expired. Ask an administrator for a new one.".into()));
+        }
+        let Some(new) = body.new_password else {
+            return Ok((jar, Json(json!({ "newPasswordRequired": true }))));
+        };
+        check_new_password(&new)?;
+        if new == password {
+            return Err(ApiError::BadRequest("Choose a password different from the temporary one".into()));
+        }
+        let hash = argon(move || hash_password(&new)).await??;
+        // the old hash: a temporary password works once
+        let changed = sqlx::query("UPDATE users SET password_hash = $2, temp_password_until = NULL WHERE id = $1 AND password_hash = $3")
+            .bind(&id)
+            .bind(hash)
+            .bind(old_hash)
+            .execute(&state.db)
+            .await?
+            .rows_affected();
+        if changed == 0 {
+            return Err(ApiError::BadRequest("Invalid email or password".into()));
+        }
+        audit_at(&state.db, Some(&id), "auth.password_changed", json!({}), None, ip.as_deref()).await;
+    }
+    // 2FA on: the password alone isn't enough; hand out a short ticket for the code step
     if totp.is_some() {
         let ticket = sign(&state, &id, "mfa", MFA_TICKET_SECS)?;
         return Ok((jar, Json(json!({ "mfaRequired": true, "ticket": ticket }))));
