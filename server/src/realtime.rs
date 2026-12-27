@@ -302,6 +302,22 @@ struct Cache {
     gen: u64,
     ws: HashMap<String, (Instant, Arc<WsMembers>)>,
     ch: HashMap<String, (Instant, Arc<ChanInfo>)>,
+    sessions: HashMap<String, (Instant, SessionLimits)>,
+}
+
+/// What auth.rs checks a session token against: (sessions valid after,
+/// shortest session length of their workspaces); `None`: no active account.
+pub type SessionLimits = Option<(i64, Option<i32>)>;
+
+/// How long a node may reuse `SessionLimits` (SESSION_CACHE_SECS, 0 = never).
+/// Revocations clear them on every node at once (`sessions_changed`); this
+/// only bounds a revocation whose event got lost.
+fn session_ttl() -> Duration {
+    static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TTL.get_or_init(|| {
+        let secs = std::env::var("SESSION_CACHE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5);
+        Duration::from_secs(secs)
+    })
 }
 
 fn fresh<T: Clone>(e: Option<&(Instant, T)>) -> Option<T> {
@@ -621,6 +637,10 @@ impl Hub {
         if v.get("ping").is_some() {
             return Ok(());
         }
+        if v.get("sessions").is_some() {
+            self.forget_sessions();
+            return Ok(());
+        }
         if is_workspace_wide(&v) {
             self.forget_workspace(v["ws"].as_str().unwrap_or_default());
         }
@@ -760,9 +780,51 @@ impl Hub {
         Ok(Some(v))
     }
 
+    /// Session limits of a user, from this node's cache or the database.
+    pub async fn session_limits(&self, db: &PgPool, uid: &str) -> Result<SessionLimits, sqlx::Error> {
+        let gen = {
+            let c = self.cache.lock().expect("cache lock");
+            if let Some((_, v)) = c.sessions.get(uid).filter(|(t, _)| t.elapsed() < session_ttl()) {
+                return Ok(*v);
+            }
+            c.gen
+        };
+        let v: SessionLimits = sqlx::query_as(
+            "SELECT u.sessions_valid_after,
+                    (SELECT min(w.session_hours) FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = u.id)
+               FROM users u WHERE u.id = $1 AND u.deactivated_at IS NULL",
+        )
+        .bind(uid)
+        .fetch_optional(db)
+        .await?;
+        let mut c = self.cache.lock().expect("cache lock");
+        if c.gen == gen {
+            if c.sessions.len() >= CACHE_MAX {
+                c.sessions.clear();
+            }
+            c.sessions.insert(uid.to_string(), (Instant::now(), v));
+        }
+        Ok(v)
+    }
+
+    /// Sessions were revoked or accounts (de)activated: every node re-reads
+    /// them. Call after the change is committed. (Workspace-wide events clear
+    /// them too: session length and membership changes go through `publish`.)
+    pub async fn sessions_changed(&self, db: &PgPool) {
+        self.forget_sessions();
+        self.emit(db, json!({ "sessions": true, "direct": { "users": [], "event": null } })).await;
+    }
+
+    fn forget_sessions(&self) {
+        let mut c = self.cache.lock().expect("cache lock");
+        c.gen += 1;
+        c.sessions.clear();
+    }
+
     fn forget_workspace(&self, ws: &str) {
         let mut c = self.cache.lock().expect("cache lock");
         c.gen += 1;
+        c.sessions.clear();
         c.ws.remove(ws);
         c.ch.retain(|_, (_, i)| i.ws != ws);
     }
@@ -770,6 +832,7 @@ impl Hub {
     fn forget_all(&self) {
         let mut c = self.cache.lock().expect("cache lock");
         c.gen += 1;
+        c.sessions.clear();
         c.ws.clear();
         c.ch.clear();
     }

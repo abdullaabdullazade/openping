@@ -118,7 +118,9 @@ fn check_production(cfg: &Config) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let _ = dotenvy::dotenv();
+    // only ./.env: dotenv() also searches every parent folder, so without a
+    // server/.env it would load an unrelated one (say ~/.env)
+    let _ = dotenvy::from_path(".env");
     load_secret_files()?;
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
 }
@@ -171,7 +173,7 @@ async fn run() -> anyhow::Result<()> {
     cfg.storage.init().await?;
     tracing::info!("files stored in {}", cfg.storage.describe());
 
-    let db = PgPoolOptions::new().max_connections(20).connect(&db::url()).await?;
+    let db = PgPoolOptions::new().max_connections(db::pool_size()?).connect(&db::url()).await?;
     // LISTEN/NOTIFY, session advisory locks and the migration lock need a real
     // session: DATABASE_DIRECT_URL when DATABASE_URL goes through PgBouncer
     db::init_direct()?;

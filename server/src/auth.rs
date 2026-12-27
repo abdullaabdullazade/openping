@@ -124,14 +124,7 @@ where
         };
         // signed out everywhere after this token was issued, or older than the
         // shortest session length any of their workspaces allows
-        let row: Option<(i64, Option<i32>)> = sqlx::query_as(
-            "SELECT u.sessions_valid_after,
-                    (SELECT min(w.session_hours) FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = u.id)
-               FROM users u WHERE u.id = $1 AND u.deactivated_at IS NULL",
-        )
-        .bind(&uid)
-        .fetch_optional(&state.db)
-        .await?;
+        let row = state.hub.session_limits(&state.db, &uid).await?;
         let Some((valid_after, hours)) = row else { return Ok(MaybeUser(None)) };
         let now = now_ms() / 1000;
         if iat < valid_after || hours.is_some_and(|h| now - iat > h as i64 * 3600) {
@@ -366,6 +359,7 @@ pub async fn signout_others(
         .bind(now_ms() / 1000)
         .execute(&state.db)
         .await?;
+    state.hub.sessions_changed(&state.db).await;
     audit_at(&state.db, Some(&uid), "auth.signout_others", json!({}), None, ip.as_deref()).await;
     let token = sign(&state, &uid, "session", SESSION_SECS)?;
     Ok((jar.add(session_cookie(&state, token)), Json(json!({ "ok": true }))))

@@ -482,6 +482,7 @@ async fn account_state(st: &AppState, u: &DirUser, a: &mut Account, s: &mut Summ
             .bind(now / 1000 + 1)
             .execute(&st.db)
             .await?;
+        st.hub.sessions_changed(&st.db).await;
         a.deactivated = true;
         a.deactivated_by = Some("ldap".into());
         s.deactivated += 1;
@@ -494,6 +495,7 @@ async fn account_state(st: &AppState, u: &DirUser, a: &mut Account, s: &mut Summ
             .bind(&a.id)
             .execute(&st.db)
             .await?;
+        st.hub.sessions_changed(&st.db).await;
         a.deactivated = false;
         a.deactivated_by = None;
         s.reactivated += 1;

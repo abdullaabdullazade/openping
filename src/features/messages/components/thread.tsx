@@ -7,6 +7,7 @@ import { useQuery } from "@/lib/backend/react";
 import { useMutation as useRpcMutation, useQuery as useRpcQuery } from "@/lib/backend/react";
 import { Id } from "@/lib/backend/types";
 import { useChannelId } from "@/hooks/use-channel-id";
+import { useLoadOlder } from "@/hooks/use-load-older";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import { TypingIndicator, sendTyping } from "@/features/realtime";
 import { useCurrentUser } from "@/features/auth/components/api/use-current-user";
@@ -94,6 +95,8 @@ export const Threads = ({ messageId, onClose }: ThreadsProps) => {
   const channel = useQuery(api.channels.getById, message?.channelId ? { id: message.channelId } : "skip");
   const replyCount = results?.length ?? 0;
   const myId = currentMember?._id;
+  // older replies load as the top of the (column-reversed) list scrolls into view
+  const watchTop = useLoadOlder(status === "CanLoadMore", loadMore);
 
   if (rootLoading || status === "LoadingFirstPage")
     return (
@@ -116,19 +119,6 @@ export const Threads = ({ messageId, onClose }: ThreadsProps) => {
         </Centered>
       </div>
     );
-
-  // older replies load as the top of the (column-reversed) list scrolls into view
-  const watchTop = (el: HTMLDivElement | null) => {
-    if (!el) return;
-    const io = new IntersectionObserver(
-      ([e]) => {
-        if (e.isIntersecting && status === "CanLoadMore") loadMore();
-      },
-      { threshold: 1 }
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  };
 
   return (
     <div className="flex h-full flex-col">
@@ -176,14 +166,14 @@ export const Threads = ({ messageId, onClose }: ThreadsProps) => {
                 setEditingId={setEditingId}
               />
             ))}
-            <div className="h-1" ref={watchTop} />
-            {status === "LoadingMore" && (
-              <Divider>
-                <Loader className="size-4 animate-spin" />
-              </Divider>
-            )}
           </div>
         ))}
+        <div className="h-1 shrink-0" ref={watchTop} />
+        {status === "LoadingMore" && (
+          <Divider>
+            <Loader className="size-4 animate-spin" />
+          </Divider>
+        )}
         {replyCount > 0 && (
           <div className="relative my-2 flex items-center px-5">
             <span className="pr-3 text-[13px] text-[#616061]">

@@ -244,7 +244,21 @@ type HuddleRow = (String, i64, String, Option<String>, Option<String>);
 #[serde(rename_all = "camelCase")]
 struct PageOpts {
     num_items: i64,
+    /// messages older than this one (the previous page's `continueCursor`)
     cursor: Option<String>,
+    /// stop at this message, included: a page that keeps its older edge while
+    /// new messages arrive
+    end_cursor: Option<String>,
+}
+
+/// Most messages one `messages.get` returns (src/lib/backend/pages.ts).
+const PAGE_MAX: i64 = 200;
+
+/// Position in a newest-first message list: "<created_at>_<id>".
+fn parse_cursor(s: &str) -> ApiResult<(i64, String)> {
+    s.split_once('_')
+        .and_then(|(at, id)| Some((at.parse().ok()?, id.to_string())))
+        .ok_or_else(|| bad("Invalid cursor"))
 }
 
 // ---- context / helpers -----------------------------------------------------------
@@ -804,6 +818,117 @@ impl Ctx<'_> {
         Ok(json!({ "kind": "unknown", "label": "" }))
     }
 
+    /// `can_read` + `location` for a whole list, in at most three queries:
+    /// message id -> (readable by `me`, where it lives).
+    async fn places(&self, msgs: &[MessageRow], me: &MemberRow) -> ApiResult<HashMap<String, (bool, Value)>> {
+        type Place = (Option<String>, Option<String>);
+        let parents: Vec<&str> = msgs.iter().filter_map(|m| m.parent_message_id.as_deref()).collect();
+        let roots: HashMap<String, Place> = if parents.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                "SELECT id, channel_id, conversation_id FROM messages WHERE id = ANY($1)",
+            )
+            .bind(&parents).fetch_all(self.db).await?
+            .into_iter().map(|(id, ch, cv)| (id, (ch, cv))).collect()
+        };
+        // a reply may name only its thread
+        let place = |m: &MessageRow| -> Place {
+            let root = m.parent_message_id.as_ref().and_then(|p| roots.get(p));
+            (
+                m.channel_id.clone().or_else(|| root.and_then(|r| r.0.clone())),
+                m.conversation_id.clone().or_else(|| root.and_then(|r| r.1.clone())),
+            )
+        };
+        let placed: Vec<(&MessageRow, Place)> = msgs.iter().map(|m| (m, place(m))).collect();
+        let ch_ids: Vec<&str> = placed.iter().filter_map(|(_, p)| p.0.as_deref()).collect();
+        let cv_ids: Vec<&str> = placed.iter().filter_map(|(_, p)| p.1.as_deref()).collect();
+
+        // id -> (name, workspace, private, am I in it)
+        let channels: HashMap<String, (String, String, bool, bool)> = if ch_ids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, (String, String, String, bool, bool)>(
+                "SELECT ch.id, ch.name, ch.workspace_id, ch.is_private,
+                        EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = ch.id AND x.member_id = $2)
+                   FROM channels ch WHERE ch.id = ANY($1)",
+            )
+            .bind(&ch_ids).bind(&me.id).fetch_all(self.db).await?
+            .into_iter().map(|(id, name, ws, private, mine)| (id, (name, ws, private, mine))).collect()
+        };
+        // id -> (am I one of the two, the other member, their name)
+        let convs: HashMap<String, (bool, String, Option<String>)> = if cv_ids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as::<_, (String, bool, String, Option<String>)>(
+                "SELECT c.id, $2 IN (c.member_one_id, c.member_two_id), o.id, u.name
+                   FROM conversations c
+                   JOIN members o ON o.id = CASE WHEN c.member_one_id = $2 THEN c.member_two_id ELSE c.member_one_id END
+                   JOIN users u ON u.id = o.user_id
+                  WHERE c.id = ANY($1)",
+            )
+            .bind(&cv_ids).bind(&me.id).fetch_all(self.db).await?
+            .into_iter().map(|(id, mine, other, name)| (id, (mine, other, name))).collect()
+        };
+
+        Ok(placed
+            .into_iter()
+            .map(|(m, (ch, cv))| {
+                let readable = m.workspace_id == me.workspace_id
+                    && match (&cv, &ch) {
+                        (Some(cv), _) => convs.get(cv).is_some_and(|c| c.0),
+                        (None, Some(ch)) => channels
+                            .get(ch)
+                            .is_some_and(|(_, ws, private, mine)| *ws == me.workspace_id && ((!private && me.role != "guest") || *mine)),
+                        (None, None) => true,
+                    };
+                let location = if let Some(ch) = ch {
+                    let label = channels.get(&ch).map(|c| format!("#{}", c.0)).unwrap_or_else(|| "#deleted".into());
+                    json!({ "kind": "channel", "channelId": ch, "label": label })
+                } else if let Some(cv) = cv {
+                    let other = convs.get(&cv);
+                    let label = other.and_then(|c| c.2.clone()).unwrap_or_else(|| "Direct message".into());
+                    json!({ "kind": "dm", "memberId": other.map(|c| &c.1), "label": label })
+                } else {
+                    json!({ "kind": "unknown", "label": "" })
+                };
+                (m.id.clone(), (readable, location))
+            })
+            .collect())
+    }
+
+    /// `populate` by message id; the same message may be listed twice.
+    async fn populate_map(&self, mut rows: Vec<MessageRow>) -> ApiResult<HashMap<String, Value>> {
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|r| seen.insert(r.id.clone()));
+        Ok(self
+            .populate(rows)
+            .await?
+            .into_iter()
+            .filter_map(|v| Some((v["_id"].as_str()?.to_string(), v)))
+            .collect())
+    }
+
+    async fn messages_by_id(&self, ids: &[String]) -> ApiResult<Vec<MessageRow>> {
+        Ok(sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ANY($1)")).bind(ids).fetch_all(self.db).await?)
+    }
+
+    /// member id -> their user
+    async fn users_of_members(&self, member_ids: &[String]) -> ApiResult<HashMap<String, UserRow>> {
+        #[derive(FromRow)]
+        struct MU {
+            mid: String,
+            #[sqlx(flatten)]
+            u: UserRow,
+        }
+        let rows: Vec<MU> = sqlx::query_as(&format!(
+            "SELECT m.id mid, u.{} FROM members m JOIN users u ON u.id = m.user_id WHERE m.id = ANY($1)",
+            USER_COLS.replace(", ", ", u.")
+        ))
+        .bind(member_ids).fetch_all(self.db).await?;
+        Ok(rows.into_iter().map(|r| (r.mid, r.u)).collect())
+    }
+
     async fn dm_location(&self, conv_id: &str, me: &str) -> ApiResult<Value> {
         let other = self
             .conversation(conv_id)
@@ -1047,11 +1172,9 @@ impl Ctx<'_> {
     }
 }
 
-fn page_of(mut items: Vec<Value>, opts: &PageOpts, offset: i64) -> Value {
-    let is_done = (items.len() as i64) <= opts.num_items;
-    items.truncate(opts.num_items as usize);
-    let next = offset + items.len() as i64;
-    json!({ "page": items, "isDone": is_done, "continueCursor": next.to_string() })
+/// MSG_COLS of the table aliased `alias`.
+fn msg_cols(alias: &str) -> String {
+    MSG_COLS.split(", ").map(|c| format!("{alias}.{c}")).collect::<Vec<_>>().join(", ")
 }
 
 // ---- endpoint ---------------------------------------------------------------------
@@ -2183,6 +2306,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             }
             sqlx::query("UPDATE workspaces SET session_hours = $2, ip_allowlist = $3::cidr[] WHERE id = $1")
                 .bind(&a.workspace_id).bind(a.session_hours).bind(&list).execute(c.db).await?;
+            c.st.hub.sessions_changed(c.db).await;
             m(true, &a.workspace_id)
         }
         "admin.signOutMember" => {
@@ -2198,6 +2322,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 return Err(bad("Use \"Sign out of all other sessions\" for your own account"));
             }
             sqlx::query("UPDATE users SET sessions_valid_after = $2 WHERE id = $1").bind(&target).bind(now_ms() / 1000 + 1).execute(c.db).await?;
+            c.st.hub.sessions_changed(c.db).await;
             Ok(Out { scoped: None, notify: None, value: json!(true), ws: Some(a.workspace_id.clone()), extra: vec![target] })
         }
 
@@ -2464,26 +2589,43 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 return empty();
             };
             let _ = ws;
-            let offset: i64 = a.pagination_opts.cursor.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let limit = a.pagination_opts.num_items.clamp(1, 200);
-            let rows: Vec<MessageRow> = if let Some(p) = &a.parent_message_id {
-                sqlx::query_as(&format!(
-                    "SELECT {MSG_COLS} FROM messages WHERE parent_message_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
-                ))
-                .bind(p).bind(limit + 1).bind(offset).fetch_all(c.db).await?
-            } else if let Some(ch) = &a.channel_id {
-                sqlx::query_as(&format!(
-                    "SELECT {MSG_COLS} FROM messages WHERE channel_id = $1 AND parent_message_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
-                ))
-                .bind(ch).bind(limit + 1).bind(offset).fetch_all(c.db).await?
-            } else {
-                sqlx::query_as(&format!(
-                    "SELECT {MSG_COLS} FROM messages WHERE conversation_id = $1 AND parent_message_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
-                ))
-                .bind(a.conversation_id.as_deref()).bind(limit + 1).bind(offset).fetch_all(c.db).await?
+            let opts = &a.pagination_opts;
+            let limit = opts.num_items.clamp(1, PAGE_MAX);
+            // clients from before keyset cursors send a plain row offset
+            let offset: Option<i64> = opts.cursor.as_deref().and_then(|s| s.parse().ok());
+            let before = match opts.cursor.as_deref().filter(|s| offset.is_none() && !s.is_empty()) {
+                Some(s) => Some(parse_cursor(s)?),
+                None => None,
             };
-            let items = c.populate(rows).await?;
-            q(page_of(items, &PageOpts { num_items: limit, cursor: None }, offset))
+            let until = opts.end_cursor.as_deref().map(parse_cursor).transpose()?;
+            let (place, id) = if let Some(p) = &a.parent_message_id {
+                ("parent_message_id = $1", p)
+            } else if let Some(ch) = &a.channel_id {
+                ("channel_id = $1 AND parent_message_id IS NULL", ch)
+            } else if let Some(cv) = &a.conversation_id {
+                ("conversation_id = $1 AND parent_message_id IS NULL", cv)
+            } else {
+                return empty();
+            };
+            // conditions only when used, so the planner sees a plain index range
+            let mut sql = format!("SELECT {MSG_COLS} FROM messages WHERE {place}");
+            let mut n = 3;
+            for (cond, on) in [("<", before.is_some()), (">=", until.is_some())] {
+                if on {
+                    n += 2;
+                    sql.push_str(&format!(" AND (created_at, id) {cond} (${}, ${})", n - 1, n));
+                }
+            }
+            sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3");
+            let mut query = sqlx::query_as::<_, MessageRow>(&sql).bind(id).bind(limit + 1).bind(offset.unwrap_or(0).max(0));
+            for (at, id) in [&before, &until].into_iter().flatten() {
+                query = query.bind(at).bind(id);
+            }
+            let mut rows = query.fetch_all(c.db).await?;
+            let is_done = rows.len() as i64 <= limit;
+            rows.truncate(limit as usize);
+            let next = rows.last().map(|r| format!("{}_{}", r.created_at, r.id)).unwrap_or_default();
+            q(json!({ "page": c.populate(rows).await?, "isDone": is_done, "continueCursor": next }))
         }
         "messages.getById" => {
             #[derive(Deserialize)]
@@ -2824,36 +2966,47 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             struct A { workspace_id: String }
             let a: A = args(a)?;
             let me = c.require_member(&a.workspace_id).await?;
+            // start from my own threads (indexed), not from every message
             let roots: Vec<MessageRow> = sqlx::query_as(&format!(
-                r#"SELECT {} FROM messages m
+                r#"WITH mine AS (
+                     SELECT id FROM messages WHERE member_id = $2 AND parent_message_id IS NULL
+                     UNION
+                     SELECT parent_message_id FROM messages WHERE member_id = $2 AND parent_message_id IS NOT NULL
+                     UNION
+                     SELECT message_id FROM thread_follows WHERE member_id = $2 AND following)
+                   SELECT {} FROM mine JOIN messages m ON m.id = mine.id
                    JOIN LATERAL (SELECT max(created_at) last FROM messages r WHERE r.parent_message_id = m.id) t ON t.last IS NOT NULL
                    WHERE m.workspace_id = $1 AND m.parent_message_id IS NULL
-                     AND (m.member_id = $2
-                          OR EXISTS (SELECT 1 FROM messages r WHERE r.parent_message_id = m.id AND r.member_id = $2)
-                          OR EXISTS (SELECT 1 FROM thread_follows f WHERE f.message_id = m.id AND f.member_id = $2 AND f.following))
                      AND NOT EXISTS (SELECT 1 FROM thread_follows f WHERE f.message_id = m.id AND f.member_id = $2 AND NOT f.following)
                    ORDER BY t.last DESC LIMIT 30"#,
-                MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+                msg_cols("m")
             ))
             .bind(&a.workspace_id).bind(&me.id).fetch_all(c.db).await?;
-            let mut out = vec![];
-            for root in roots {
-                if !c.can_read(&root, &me).await? {
-                    continue;
-                }
-                // the last 3 replies, oldest first
-                let mut replies: Vec<MessageRow> = sqlx::query_as(&format!(
-                    "SELECT {MSG_COLS} FROM messages WHERE parent_message_id = $1 ORDER BY created_at DESC, id DESC LIMIT 3"
-                ))
-                .bind(&root.id).fetch_all(c.db).await?;
-                replies.reverse();
-                let total: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE parent_message_id = $1")
-                    .bind(&root.id).fetch_one(c.db).await?;
-                let loc = c.location(&root, &me.id).await?;
-                let mut pr = c.populate(vec![root]).await?;
-                let Some(root) = pr.pop() else { continue };
-                out.push(json!({ "root": root, "replies": c.populate(replies).await?, "replyCount": total, "location": loc }));
+            let places = c.places(&roots, &me).await?;
+            let roots: Vec<MessageRow> = roots.into_iter().filter(|r| places.get(&r.id).is_some_and(|p| p.0)).collect();
+            let ids: Vec<String> = roots.iter().map(|r| r.id.clone()).collect();
+            // the last 3 replies of each, oldest first
+            let replies: Vec<MessageRow> = sqlx::query_as(&format!(
+                r#"SELECT {} FROM unnest($1::text[]) root(id)
+                   CROSS JOIN LATERAL (SELECT * FROM messages WHERE parent_message_id = root.id
+                                       ORDER BY created_at DESC, id DESC LIMIT 3) r
+                   ORDER BY r.created_at, r.id"#,
+                msg_cols("r")
+            ))
+            .bind(&ids).fetch_all(c.db).await?;
+            let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
+            for r in &replies {
+                by_root.entry(r.parent_message_id.clone().unwrap_or_default()).or_default().push(r.id.clone());
             }
+            let msgs = c.populate_map(roots.into_iter().chain(replies).collect()).await?;
+            let out: Vec<Value> = ids
+                .iter()
+                .filter_map(|id| {
+                    let root = msgs.get(id)?;
+                    let replies: Vec<&Value> = by_root.get(id).into_iter().flatten().filter_map(|r| msgs.get(r)).collect();
+                    Some(json!({ "root": root, "replies": replies, "replyCount": root["threadCount"], "location": places.get(id)?.1 }))
+                })
+                .collect();
             q(out)
         }
 
@@ -3155,7 +3308,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 r#"SELECT {} FROM pins p JOIN messages m ON m.id = p.message_id
                    WHERE ($1::text IS NOT NULL AND p.channel_id = $1) OR ($2::text IS NOT NULL AND p.conversation_id = $2)
                    ORDER BY p.created_at DESC"#,
-                MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+                msg_cols("m")
             )).bind(&a.channel_id).bind(&a.conversation_id).fetch_all(c.db).await?;
             let Some(first) = rows.first() else { return q(json!([])) };
             let me = c.require_member(&first.workspace_id).await?;
@@ -3183,15 +3336,15 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let rows: Vec<(String, i64)> = sqlx::query_as(
                 "SELECT message_id, created_at FROM saved WHERE member_id = $1 ORDER BY created_at DESC LIMIT 200",
             ).bind(&me.id).fetch_all(c.db).await?;
-            let mut out = vec![];
-            for (mid, at) in rows {
-                let Some(msg) = c.message(&mid).await? else { continue };
-                if !c.can_read(&msg, &me).await? { continue }
-                let loc = c.location(&msg, &me.id).await?;
-                if let Some(pm) = c.populate(vec![msg]).await?.into_iter().next() {
-                    out.push(json!({ "savedAt": at, "message": pm, "location": loc }));
-                }
-            }
+            let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+            let mut msgs = c.messages_by_id(&ids).await?;
+            let places = c.places(&msgs, &me).await?;
+            msgs.retain(|m| places.get(&m.id).is_some_and(|p| p.0));
+            let msgs = c.populate_map(msgs).await?;
+            let out: Vec<Value> = rows
+                .iter()
+                .filter_map(|(mid, at)| Some(json!({ "savedAt": at, "message": msgs.get(mid)?, "location": places.get(mid)?.1 })))
+                .collect();
             q(out)
         }
 
@@ -3211,7 +3364,8 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             // mentions (@first, @full name, @channel, @here)
             let mentions: Vec<MessageRow> = sqlx::query_as(&format!(
                 r#"SELECT {MSG_COLS} FROM messages WHERE workspace_id = $1 AND member_id <> $2
-                   AND (lower(body) LIKE '%@' || $3 || '%' OR lower(body) LIKE '%@channel%' OR lower(body) LIKE '%@here%')
+                   AND text LIKE '%@%' -- messages_mention_idx
+                   AND (lower(text) LIKE '%@' || $3 || '%' OR lower(text) LIKE '%@channel%' OR lower(text) LIKE '%@here%')
                    ORDER BY created_at DESC LIMIT 100"#
             )).bind(&a.workspace_id).bind(&me.id).bind(&first).fetch_all(c.db).await?;
             let mentions: Vec<MessageRow> = mentions
@@ -3223,10 +3377,12 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 .collect();
             // replies to my messages
             let replies: Vec<MessageRow> = sqlx::query_as(&format!(
-                r#"SELECT {} FROM messages r JOIN messages p ON p.id = r.parent_message_id
-                   WHERE r.workspace_id = $1 AND p.member_id = $2 AND r.member_id <> $2
+                r#"SELECT {} FROM messages r
+                   -- ARRAY: look replies up by thread instead of joining every reply
+                   WHERE r.parent_message_id = ANY(ARRAY(SELECT id FROM messages WHERE member_id = $2))
+                     AND r.workspace_id = $1 AND r.member_id <> $2
                    ORDER BY r.created_at DESC LIMIT 100"#,
-                MSG_COLS.split(", ").map(|c| format!("r.{c}")).collect::<Vec<_>>().join(", ")
+                msg_cols("r")
             )).bind(&a.workspace_id).bind(&me.id).fetch_all(c.db).await?;
             // reactions on my messages
             #[derive(FromRow)]
@@ -3238,24 +3394,24 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                    ORDER BY r.created_at DESC LIMIT 100"#,
             ).bind(&a.workspace_id).bind(&me.id).fetch_all(c.db).await?;
 
-            for (kind, list) in [("mention", mentions), ("thread", replies)] {
-                for msg in list {
-                    if !c.can_read(&msg, &me).await? { continue }
-                    let actor = c.user_of_member(&msg.member_id).await?;
-                    let loc = c.location(&msg, &me.id).await?;
-                    let (id, at) = (msg.id.clone(), msg.created_at);
-                    if let Some(pm) = c.populate(vec![msg]).await?.into_iter().next() {
-                        items.push((at, json!({ "id": format!("{kind}-{id}"), "kind": kind, "time": at, "actor": actor, "message": pm, "location": loc })));
-                    }
-                }
+            let reacted: Vec<String> = reacts.iter().map(|r| r.message_id.clone()).collect();
+            let reacted = c.messages_by_id(&reacted).await?;
+            let listed: Vec<(&str, String, i64, String)> = [("mention", &mentions), ("thread", &replies)]
+                .into_iter()
+                .flat_map(|(kind, list)| list.iter().map(move |m| (kind, m.id.clone(), m.created_at, m.member_id.clone())))
+                .collect();
+            let actors: Vec<String> = listed.iter().map(|x| x.3.clone()).chain(reacts.iter().map(|r| r.member_id.clone())).collect();
+            let actors = c.users_of_members(&actors).await?;
+            let all: Vec<MessageRow> = mentions.into_iter().chain(replies).chain(reacted).collect();
+            let places = c.places(&all, &me).await?;
+            let msgs = c.populate_map(all).await?;
+            for (kind, id, at, member) in &listed {
+                let (Some((true, loc)), Some(pm)) = (places.get(id), msgs.get(id)) else { continue };
+                items.push((*at, json!({ "id": format!("{kind}-{id}"), "kind": kind, "time": at, "actor": actors.get(member), "message": pm, "location": loc })));
             }
-            for r in reacts {
-                let Some(msg) = c.message(&r.message_id).await? else { continue };
-                let actor = c.user_of_member(&r.member_id).await?;
-                let loc = c.location(&msg, &me.id).await?;
-                if let Some(pm) = c.populate(vec![msg]).await?.into_iter().next() {
-                    items.push((r.created_at, json!({ "id": format!("reaction-{}", r.id), "kind": "reaction", "time": r.created_at, "actor": actor, "message": pm, "value": r.value, "location": loc })));
-                }
+            for r in &reacts {
+                let (Some((_, loc)), Some(pm)) = (places.get(&r.message_id), msgs.get(&r.message_id)) else { continue };
+                items.push((r.created_at, json!({ "id": format!("reaction-{}", r.id), "kind": "reaction", "time": r.created_at, "actor": actors.get(&r.member_id), "message": pm, "value": r.value, "location": loc })));
             }
             items.sort_by_key(|x| std::cmp::Reverse(x.0));
             q(items.into_iter().map(|x| x.1).collect::<Vec<_>>())
@@ -3307,23 +3463,30 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                      AND (m.conversation_id IS NULL OR cv.member_one_id = $3 OR cv.member_two_id = $3)
                      AND (ch.id IS NULL OR {})
                    ORDER BY m.created_at DESC LIMIT 200"#,
-                MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", "),
+                msg_cols("m"),
                 visible_channel_sql("$3")
             )).bind(&a.workspace_id).bind(&a.channel_id).bind(&me.id).fetch_all(c.db).await?;
-            let mut out = vec![];
-            for msg in rows {
-                let Some(fid) = msg.image.clone() else { continue };
-                let info: Option<(String, String, i64)> =
-                    sqlx::query_as("SELECT content_type, name, size_bytes FROM files WHERE id = $1").bind(&fid).fetch_optional(c.db).await?;
-                let (ct, fname, size) = info.unwrap_or_else(|| ("image/png".into(), String::new(), 0));
-                let author = c.user_of_member(&msg.member_id).await?;
-                let loc = c.location(&msg, &me.id).await?;
-                out.push(json!({
-                    "messageId": msg.id, "url": format!("/api/files/{fid}"),
-                    "name": fname, "contentType": ct, "size": size, "isImage": ct.starts_with("image/"),
-                    "time": msg.created_at, "author": author, "location": loc,
-                }));
-            }
+            let file_ids: Vec<&str> = rows.iter().filter_map(|m| m.image.as_deref()).collect();
+            let files: HashMap<String, (String, String, i64)> = sqlx::query_as::<_, (String, String, String, i64)>(
+                "SELECT id, content_type, name, size_bytes FROM files WHERE id = ANY($1)",
+            )
+            .bind(&file_ids).fetch_all(c.db).await?
+            .into_iter().map(|(id, ct, name, size)| (id, (ct, name, size))).collect();
+            let authors: Vec<String> = rows.iter().map(|m| m.member_id.clone()).collect();
+            let authors = c.users_of_members(&authors).await?;
+            let places = c.places(&rows, &me).await?;
+            let out: Vec<Value> = rows
+                .iter()
+                .filter_map(|msg| {
+                    let fid = msg.image.as_ref()?;
+                    let (ct, fname, size) = files.get(fid).cloned().unwrap_or_else(|| ("image/png".into(), String::new(), 0));
+                    Some(json!({
+                        "messageId": msg.id, "url": format!("/api/files/{fid}"),
+                        "name": fname, "contentType": ct, "size": size, "isImage": ct.starts_with("image/"),
+                        "time": msg.created_at, "author": authors.get(&msg.member_id), "location": places.get(&msg.id)?.1,
+                    }))
+                })
+                .collect();
             q(out)
         }
 
@@ -3531,7 +3694,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                        UNION ALL
                        SELECT * FROM messages x WHERE x.conversation_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $3)) m)
                    SELECT {} FROM unread m WHERE rn <= 20 ORDER BY m.created_at"#,
-                MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+                msg_cols("m")
             ))
             .bind(&a.workspace_id).bind(&me.id).bind(me.created_at)
             .fetch_all(c.db).await?;
@@ -3869,7 +4032,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                      AND ($11::bigint IS NULL OR m.created_at >= $11)
                      AND ($12::text[] IS NULL OR m.id = ANY($12))
                    ORDER BY m.created_at DESC LIMIT 50"#,
-                MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", "),
+                msg_cols("m"),
                 visible_channel_sql("$3")
             ))
             .bind(&a.workspace_id).bind(&like).bind(&me.id)
@@ -3878,17 +4041,15 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             .bind(from_me).bind(has_file).bind(has_link).bind(has_pin).bind(before).bind(after)
             .bind(&candidates)
             .fetch_all(c.db).await?;
+            let places = c.places(&rows, &me).await?;
             let mut out = vec![];
-            for msg in rows {
-                let loc = c.location(&msg, &me.id).await?;
-                let hl = hits.as_ref().and_then(|h| h.highlights.get(&msg.id).cloned());
-                if let Some(pm) = c.populate(vec![msg]).await?.into_iter().next() {
-                    let mut item = json!({ "message": pm, "location": loc });
-                    if let Some(hl) = hl {
-                        item["highlights"] = json!(hl); // HTML-escaped, <mark> around matches
-                    }
-                    out.push(item);
+            for pm in c.populate(rows).await? {
+                let id = pm["_id"].as_str().unwrap_or_default().to_string();
+                let mut item = json!({ "message": pm, "location": places.get(&id).map(|p| &p.1) });
+                if let Some(hl) = hits.as_ref().and_then(|h| h.highlights.get(&id)) {
+                    item["highlights"] = json!(hl); // HTML-escaped, <mark> around matches
                 }
+                out.push(item);
             }
             q(out)
         }
@@ -3906,13 +4067,16 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             .bind(&me.id)
             .fetch_all(c.db)
             .await?;
-            let mut out = vec![];
-            for msg in rows {
-                let loc = c.location(&msg, &me.id).await?;
-                if let Some(pm) = c.populate(vec![msg]).await?.into_iter().next() {
-                    out.push(json!({ "message": pm, "location": loc }));
-                }
-            }
+            let places = c.places(&rows, &me).await?;
+            let out: Vec<Value> = c
+                .populate(rows)
+                .await?
+                .into_iter()
+                .map(|pm| {
+                    let loc = pm["_id"].as_str().and_then(|id| places.get(id)).map(|p| p.1.clone());
+                    json!({ "message": pm, "location": loc })
+                })
+                .collect();
             q(out)
         }
         // ---- scheduled messages (Slack "Schedule message")

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { differenceInMinutes, format, isToday, isYesterday } from "date-fns";
 import { ArrowUp, Loader, X } from "lucide-react";
 import { Id } from "@/lib/backend/types";
+import { useLoadOlder } from "@/hooks/use-load-older";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import { useCurrentMember } from "@/features/members/api/use-current-member";
 import { useCurrentUser } from "@/features/auth/components/api/use-current-user";
@@ -119,17 +120,7 @@ export const MessageList = ({
 
   const days = byDay(data ?? []);
   // the sentinel at the top (the list is column-reversed) pulls in older pages as it scrolls into view
-  const watchTop = (el: HTMLDivElement | null) => {
-    if (!el) return;
-    const io = new IntersectionObserver(
-      ([e]) => {
-        if (e.isIntersecting && canLoadMore) loadMore();
-      },
-      { threshold: 1 }
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  };
+  const watchTop = useLoadOlder(canLoadMore, loadMore);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">

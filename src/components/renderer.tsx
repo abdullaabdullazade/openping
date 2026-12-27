@@ -15,6 +15,33 @@ interface RendererProps {
   edited?: boolean;
 }
 
+/**
+ * `make(list)`, computed once per list and shared by every message on screen.
+ * Keeps the previous result while its content is the same (someone's status
+ * changed, a channel got a message), so rows don't render their body again.
+ */
+function perList<T, R>(make: (list: T[]) => R[]) {
+  const cache = new WeakMap<T[], R[]>();
+  const none: R[] = [];
+  let last = { key: "[]", value: none };
+  return (list: T[] | null | undefined): R[] => {
+    if (!list) return none;
+    let value = cache.get(list);
+    if (!value) {
+      value = make(list);
+      const key = JSON.stringify(value);
+      if (key === last.key) value = last.value;
+      else last = { key, value };
+      cache.set(list, value);
+    }
+    return value;
+  };
+}
+const fullNames = perList((members: { user: { name?: string | null } }[]) =>
+  members.map((m) => m.user.name ?? "").filter((n) => n.includes(" "))
+);
+const channelLinks = perList((channels: { _id: string; name: string }[]) => channels.map((c) => ({ id: c._id, name: c.name })));
+
 // Renders a message body synchronously from its delta (no Quill instance,
 // no effect, no layout shift); @mentions highlighted, yours in yellow,
 // bare URLs and #channels become links.
@@ -26,30 +53,22 @@ const Renderer = ({ value, edited }: RendererProps) => {
   const { data: members } = useGetMembers({ workspaceId });
   const { onOpenProfile } = usePanel();
   const { data: channels } = useGetChannels({ workspaceId });
-  const namesKey = (members ?? [])
-    .map((m) => m.user.name ?? "")
-    .filter((n) => n.includes(" "))
-    .join("\n");
-  const chanKey = (channels ?? []).map((c) => `${c._id}=${c.name}`).join("\n");
+  const names = fullNames(members);
+  const chans = channelLinks(channels);
   const emoji = useCustomEmoji(workspaceId);
   const groupsKey = useMyGroupHandles(workspaceId);
   const html = useMemo(
     () =>
       deltaToHtmlCached(value, {
         me: myFirstName,
-        names: namesKey ? namesKey.split("\n") : [],
+        names,
         edited,
-        channels: chanKey
-          ? chanKey.split("\n").map((x) => {
-              const i = x.indexOf("=");
-              return { id: x.slice(0, i), name: x.slice(i + 1) };
-            })
-          : [],
+        channels: chans,
         channelBase: `/workspace/${workspaceId}/channel/`,
         emoji,
         myGroups: groupsKey ? groupsKey.split("\n") : [],
       }),
-    [value, myFirstName, namesKey, chanKey, edited, workspaceId, emoji, groupsKey]
+    [value, myFirstName, names, chans, edited, workspaceId, emoji, groupsKey]
   );
   if (!html) return null;
   return (

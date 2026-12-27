@@ -9,6 +9,7 @@ import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import type { FunctionRef, PaginationResult } from "./api";
 import { BACKEND_MODE } from "./mode";
 import { mutate, readQuery, subscribeQuery } from "./remote";
+import { growPages, joinPages, splitFullPages, type PageOpts } from "./pages";
 import { getServerVersion, getVersion, subscribe } from "./store";
 
 const isServer = BACKEND_MODE === "server";
@@ -70,6 +71,32 @@ export type PaginationStatus = "LoadingFirstPage" | "CanLoadMore" | "LoadingMore
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type PaginatedRef = FunctionRef<any, PaginationResult<any>>;
 
+/** Several pages of one query as one external store; undefined until all are loaded. */
+function pagesStore<R>(name: string, key: string, skip: boolean) {
+  const [base, opts] = JSON.parse(key) as [object, PageOpts[]];
+  const all = skip ? [] : opts.map((paginationOpts) => ({ ...base, paginationOpts }));
+  let prev: R[] | undefined;
+  return {
+    sub: (l: () => void) => {
+      const offs = all.map((a) => subscribeQuery(name, a, l));
+      return () => offs.forEach((off) => off());
+    },
+    get: () => {
+      const entries = all.map((a) => readQuery(name, a));
+      if (skip || entries.some((e) => !e?.loaded || !e.data)) return undefined;
+      // same array while no page changed (useSyncExternalStore compares it)
+      if (!prev || entries.some((e, i) => e!.data !== prev![i])) prev = entries.map((e) => e!.data as R);
+      return prev;
+    },
+  };
+}
+
+function useRemotePages<R>(name: string, args: unknown, pages: PageOpts[], skip: boolean): R[] | undefined {
+  const key = JSON.stringify([args, pages]);
+  const store = useMemo(() => pagesStore<R>(name, key, skip), [name, key, skip]);
+  return useSyncExternalStore(store.sub, store.get, () => undefined);
+}
+
 export function usePaginatedQuery<F extends PaginatedRef>(
   fn: F,
   args: Omit<F["_args"], "paginationOpts"> | "skip",
@@ -78,18 +105,30 @@ export function usePaginatedQuery<F extends PaginatedRef>(
   type T = F["_returnType"]["page"][number];
   type Res = PaginationResult<T>;
   const version = useStoreVersion();
-  const [numItems, setNumItems] = useState(options.initialNumItems);
   const skip = args === "skip";
   const key = JSON.stringify(args);
-  const fullArgs = skip ? {} : { ...(args as object), paginationOpts: { numItems, cursor: null } };
+  const first: PageOpts[] = [{ numItems: options.initialNumItems, cursor: null }];
+  const [paged, setPaged] = useState({ key, pages: first });
+  // another channel / DM / thread: start from its newest page
+  const pages = paged.key === key ? paged.pages : first;
+  if (paged.key !== key) setPaged({ key, pages: first });
 
-  const remote = useRemote<Res>(fn.name, fullArgs, !isServer || skip);
-  // keep showing the previous page while a bigger one loads ("load more")
+  const remotePages = useRemotePages<Res>(fn.name, skip ? {} : args, pages, !isServer || skip);
+  const split = remotePages ? splitFullPages(pages, remotePages) : pages;
+  if (split !== pages) setPaged({ key, pages: split });
+  const remote = useMemo<Res | undefined>(
+    () => remotePages && { ...remotePages[remotePages.length - 1], page: joinPages<T>(remotePages) },
+    [remotePages]
+  );
+  // keep showing what we had while another page loads ("load more")
   const [last, setLast] = useState<{ key: string; res: Res } | null>(null);
   if (remote && (last?.res !== remote || last.key !== key)) setLast({ key, res: remote });
   const remoteShown = remote ?? (last?.key === key ? last.res : undefined);
   const loadingMore = isServer && !remote && !!remoteShown;
 
+  // the in-browser store has no page limit: one growing page
+  const [extra, setExtra] = useState(0);
+  const numItems = options.initialNumItems + extra;
   const local = useMemo(() => {
     if (isServer || version < 0 || skip) return undefined;
     try {
@@ -106,7 +145,16 @@ export function usePaginatedQuery<F extends PaginatedRef>(
     !result ? "LoadingFirstPage" : loadingMore ? "LoadingMore" : result.isDone ? "Exhausted" : "CanLoadMore"
   ) as PaginationStatus;
 
-  const loadMore = useCallback((n: number) => setNumItems((c) => c + n), []);
+  const loadMore = useCallback(
+    (n: number) => {
+      if (!isServer) return setExtra((c) => c + n);
+      if (!remote) return; // still loading the previous one
+      // from `pages`, not the latest state: calling twice loads one page
+      setPaged({ key, pages: growPages(pages, remote, n) });
+    },
+    [key, pages, remote]
+  );
+  const items = useMemo(() => (result?.page ?? []) as T[], [result]);
 
-  return { results: (result?.page ?? []) as T[], status, loadMore, isLoading: !result };
+  return { results: items, status, loadMore, isLoading: !result };
 }

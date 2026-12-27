@@ -29,6 +29,14 @@ pub fn url() -> String {
     non_empty("DATABASE_URL").unwrap_or_else(|| DEFAULT_URL.into())
 }
 
+/// Connections in the main pool: DATABASE_MAX_CONNECTIONS (default 20).
+pub fn pool_size() -> anyhow::Result<u32> {
+    match non_empty("DATABASE_MAX_CONNECTIONS") {
+        None => Ok(20),
+        Some(v) => v.trim().parse().ok().filter(|n| *n >= 2).ok_or_else(|| anyhow::anyhow!("DATABASE_MAX_CONNECTIONS must be a number, 2 or more")),
+    }
+}
+
 /// The direct (session) URL: DATABASE_DIRECT_URL, else DATABASE_URL.
 pub fn direct_url() -> String {
     non_empty("DATABASE_DIRECT_URL").unwrap_or_else(url)

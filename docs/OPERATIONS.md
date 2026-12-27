@@ -271,7 +271,8 @@ balancer; there is nothing to switch on. Example with two nodes and nginx:
 
 ## Postgres HA (PgBouncer, streaming replica)
 
-Many server nodes each keep a pool of 20 connections; put PgBouncer in front
+Many server nodes each keep a pool of 20 connections
+(`DATABASE_MAX_CONNECTIONS`); put PgBouncer in front
 of Postgres so they share a small number of real ones. Use **transaction
 pooling** with PgBouncer **1.21 or newer** and `max_prepared_statements` set
 (sqlx uses prepared statements). A transaction pooler can't hold a session,
