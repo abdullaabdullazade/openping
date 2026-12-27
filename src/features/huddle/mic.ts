@@ -4,7 +4,7 @@
 // Server mode: joins the huddle's room on the self-hosted LiveKit SFU, so
 // participants hear each other. Mock mode: local microphone only.
 
-import type { Room, Track } from "livekit-client";
+import type { LocalTrack, Room, Track } from "livekit-client";
 import { BACKEND_MODE } from "@/lib/backend/mode";
 import { rpc } from "@/lib/backend/remote";
 
@@ -133,9 +133,9 @@ export async function startMic(workspaceId: string, huddleId: string) {
 }
 
 async function connectLiveKit(workspaceId: string, my: number) {
-  const [{ DisconnectReason, Room, RoomEvent, Track }, { url, token }] = await Promise.all([
+  const [{ DisconnectReason, Room, RoomEvent, Track }, { url, token, audio }] = await Promise.all([
     loadLiveKit(),
-    rpc<{ url: string; token: string }>("huddles.token", { workspaceId }),
+    rpc<{ url: string; token: string; audio: boolean }>("huddles.token", { workspaceId }),
   ]);
   if (my !== gen) return; // left while it was connecting: don't open the microphone
   // receive video at the size it is shown (none while hidden), and send only
@@ -203,10 +203,14 @@ async function connectLiveKit(workspaceId: string, my: number) {
   });
   await r.connect(url, token);
   if (my !== gen) return void r.disconnect();
-  try {
-    await r.localParticipant.setMicrophoneEnabled(true);
-  } catch (e) {
-    set({ error: errMsg(e), muted: true });
+  if (!audio) {
+    set({ muted: true }); // an admin turned microphones off
+  } else {
+    try {
+      await r.localParticipant.setMicrophoneEnabled(true);
+    } catch (e) {
+      set({ error: errMsg(e), muted: true });
+    }
   }
   syncMuted();
 }
@@ -262,6 +266,25 @@ export async function toggleScreenShare() {
     // the person cancelled the browser's "choose what to share" dialog
     if (!(e instanceof Error && /NotAllowed|Permission|cancel/i.test(e.name + e.message))) set({ error: errMsg(e) });
     set({ sharing: false });
+  }
+}
+
+/** An admin turned microphones / cameras off: let go of the device, too. */
+export async function applyHuddlePolicy(policy: { audio: boolean; video: boolean }) {
+  const r = room;
+  if (!r) return;
+  const { Track } = await loadLiveKit();
+  const release = async (source: Track.Source) => {
+    const track = r.localParticipant.getTrackPublication(source)?.track;
+    if (track) await r.localParticipant.unpublishTrack(track as LocalTrack, true).catch(() => track.stop());
+  };
+  if (!policy.audio && !state.muted) {
+    set({ muted: true });
+    await release(Track.Source.Microphone);
+  }
+  if (!policy.video && state.camera) {
+    set({ camera: false });
+    await release(Track.Source.Camera);
   }
 }
 

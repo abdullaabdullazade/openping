@@ -2,6 +2,34 @@
 
 Full configuration for every optional subsystem: SSO, directory sync, antivirus, object storage, SIEM, compliance export, huddle recording, federation, high availability and production secrets. See the [README](../README.md) for the quick local setup.
 
+## Installing on one server, without internet
+
+`deploy/package.sh` builds the images and makes `release/openping.iso`, a disc
+with everything a Linux server (x86_64, Docker with Compose) needs. On Windows,
+open the disc and start `send-to-server.bat`: it copies the package over SSH and
+runs `manage.sh install`. The same file installs a newer version; a backup is
+written first, and messages, files and settings stay. The site is away for a few
+seconds then.
+
+- Open in the firewall: the site's port (443), UDP 7882 for calls, and TCP 7881
+  for calls where UDP is blocked. Everything else, signalling included, goes
+  through the site's own address.
+- `NODE_IP` in `openping/.env` is the address calls go to. It is the one the
+  server was reached at over SSH; change it if people reach the server at another
+  one, then run `./manage.sh start`.
+- A certificate of your own: `openping/certs/site.crt` and `site.key`, then
+  install again. Without one OpenPing makes its own, and `certs/root.crt` has to
+  be trusted on the computers.
+- Further settings from this guide go into `openping/server.env`, then
+  `./manage.sh start`.
+- Backups are written every night into `openping/backups/` (14 are kept, uploaded
+  files are copied once). Copy that folder and `.env` to another machine.
+  `./manage.sh restore FILE` loads one; a file that cannot be read changes nothing.
+- Anyone who can open the site can create an account, but sees a workspace only
+  with its join code.
+- Check an installation: `BASE_URL=https://... node e2e/installed.mjs` (it creates
+  two accounts and a workspace).
+
 ## Single sign-on (Active Directory via Keycloak / ADFS / Entra ID)
 
 Any OpenID Connect provider works (authorization code + PKCE, id_token checked
@@ -83,6 +111,21 @@ log as `files.blocked` (with the file's SHA-256).
   (`UPLOAD_DIR/.incoming`), never held in memory: size limit, type check and
   SHA-256 on the way in, then the ClamAV scan from that file, then a streamed
   copy into storage. The temp file is always removed.
+
+## Turning huddles off, ending a call
+
+- Admin console › Authentication › *Huddles* has a switch for the microphone
+  and one for the camera. They apply to everyone at once, also in calls in
+  progress, and LiveKit enforces them. With both off there are no huddles: the
+  ones in progress end and the huddle button disappears. Screen sharing stays
+  available while huddles are on. Cameras take most of the line: about 27 Mbit/s
+  for a call of five, against 1 Mbit/s for voices.
+- *End for all* in the huddle window closes one call for everyone. In a channel
+  the person who started it (or, once they leave, whoever has been in it
+  longest) and admins in the call have it; in a DM both people do.
+
+The server also tells LiveKit to disconnect the room, at `LIVEKIT_API_URL`
+(default: `LIVEKIT_PUBLIC_URL`). It must reach that address.
 
 ## Huddles across NAT / VPN
 

@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 
 import { cn } from "@/lib/utils";
-import { useCurrentHuddle, useHuddle, useJoinHuddle } from "@/features/extra/api";
+import { useCurrentHuddle, useHuddle, useHuddlePolicy, useJoinHuddle } from "@/features/extra/api";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import type { Id } from "@/lib/backend/types";
 import { preloadHuddle, startMic } from "./mic";
@@ -22,6 +22,7 @@ export const HuddleButton = ({
   const { data: huddle } = useHuddle({ channelId, conversationId });
   const { data: current } = useCurrentHuddle({ workspaceId });
   const { mutate: join, isPending } = useJoinHuddle();
+  const policy = useHuddlePolicy({ workspaceId });
   const router = useRouter();
   const inThis = !!current && !!huddle && current._id === huddle._id;
   const live = !!huddle && huddle.participants.length > 0;
@@ -37,6 +38,7 @@ export const HuddleButton = ({
     toast.success(live ? "Joined huddle" : "Huddle started");
   };
 
+  if (policy && !policy.audio && !policy.video) return null; // turned off by an admin
   return (
     <button
       onClick={onClick}

@@ -3,13 +3,14 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Headphones, Maximize2, Mic, MicOff, MonitorUp, PhoneOff } from "lucide-react";
 import Link from "next/link";
+import { toast } from "sonner";
 import { Hint } from "@/components/hint";
 
 import { cn } from "@/lib/utils";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { useCurrentHuddle, useHuddle, useLeaveHuddle } from "@/features/extra/api";
+import { useCurrentHuddle, useHuddle, useHuddlePolicy, useLeaveHuddle } from "@/features/extra/api";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
-import { joinedHere, micStore, startMic, stopMic, toggleMute } from "./mic";
+import { applyHuddlePolicy, joinedHere, micStore, startMic, stopMic, toggleMute } from "./mic";
 import { RecordingBadge } from "./recording";
 import { useCurrentMember } from "@/features/members/api/use-current-member";
 
@@ -28,6 +29,12 @@ export const HuddleBar = () => {
   const [now, setNow] = useState(() => Date.now());
 
   const { data: me } = useCurrentMember({ workspaceId });
+  const policy = useHuddlePolicy({ workspaceId });
+  const audioOff = policy?.audio === false;
+  // (also right after connecting, in case it changed meanwhile)
+  useEffect(() => {
+    if (policy && !mic.connecting) void applyHuddlePolicy(policy);
+  }, [policy, mic.connecting]);
 
   // huddle we just left: ignore it until the server confirms (avoids reconnecting)
   const [leftId, setLeftId] = useState<string | null>(null);
@@ -39,8 +46,11 @@ export const HuddleBar = () => {
     // only the tab/device you joined from plays the huddle
     if (current?._id && current._id !== leftId && mic.huddleId !== current._id && joinedHere(current._id))
       void startMic(workspaceId, current._id);
-    // huddle ended elsewhere (e.g. left from another tab)
-    if (current === null && mic.huddleId && !mic.connecting) stopMic();
+    // ended for everyone, or left from another tab
+    if (current === null && mic.huddleId && !mic.connecting) {
+      stopMic();
+      toast("The huddle has ended");
+    }
   }, [current, mic.huddleId, mic.connecting, workspaceId, leftId]);
 
   useEffect(() => {
@@ -112,9 +122,9 @@ export const HuddleBar = () => {
       <div className="mt-3 flex items-center gap-x-1.5">
         <button
           onClick={toggleMute}
-          disabled={!!mic.error || !here}
+          disabled={!!mic.error || !here || audioOff}
           aria-label={mic.muted ? "Unmute mic" : "Mute mic"}
-          title={mic.muted ? "Unmute mic" : "Mute mic"}
+          title={audioOff ? "An admin turned microphones off" : mic.muted ? "Unmute mic" : "Mute mic"}
           className={cn(
             "flex size-8 items-center justify-center rounded-full transition disabled:opacity-40",
             mic.muted ? "bg-[#fff] text-[#1a1d21] hover:bg-[#fff]/90" : "bg-white/10 text-white hover:bg-white/20"

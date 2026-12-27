@@ -81,15 +81,11 @@ fn from_env() -> anyhow::Result<Option<RecordingConfig>> {
         },
         Some(other) => anyhow::bail!("HUDDLE_RECORDING={other}: use local or s3"),
     };
-    let api_url = get("LIVEKIT_API_URL").unwrap_or_else(|| {
-        let public = get("LIVEKIT_PUBLIC_URL").unwrap_or_else(|| "ws://localhost:4280".into());
-        public.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1)
-    });
     Ok(Some(RecordingConfig {
         output,
         video: get("RECORDING_VIDEO").as_deref() == Some("true"),
         max_ms: get("RECORDING_MAX_MINUTES").and_then(|m| m.parse::<i64>().ok()).filter(|m| *m > 0).unwrap_or(120) * 60_000,
-        api_url: api_url.trim_end_matches('/').to_string(),
+        api_url: crate::livekit::api_url(),
         template_url: get("RECORDING_TEMPLATE_URL").filter(|u| u.starts_with("http://") || u.starts_with("https://")),
     }))
 }

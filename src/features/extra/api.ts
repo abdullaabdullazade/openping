@@ -15,6 +15,7 @@ export const useDmList = ({ workspaceId }: WS) => useLoaded(useQuery(api.dms.lis
 export const useFiles = (args: WS & { channelId?: Id<"channels"> }) => useLoaded(useQuery(api.files.get, args));
 export const useHuddle = (args: { channelId?: Id<"channels">; conversationId?: Id<"conversations"> }) =>
   useLoaded(useQuery(api.huddles.get, args.channelId || args.conversationId ? args : "skip"));
+export const useHuddlePolicy = ({ workspaceId }: WS) => useQuery(api.huddles.policy, { workspaceId });
 export const useCurrentHuddle = ({ workspaceId }: WS) => useLoaded(useQuery(api.huddles.current, { workspaceId }));
 
 /** Small wrapper giving mutations a pending flag. */

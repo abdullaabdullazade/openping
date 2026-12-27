@@ -44,6 +44,7 @@ import { ADMIN_PERMISSIONS, usePermissions, type Permission } from "@/features/g
 import { RolesAdmin } from "@/features/governance/roles-admin";
 import { BannerAdmin, TermsAdmin } from "@/features/governance/policy-admin";
 import { FederationAdmin } from "@/features/federation/components/federation-admin";
+import { HuddlesSection } from "./huddles-section";
 import { useResetPassword } from "./reset-password";
 
 type Tab = "members" | "security" | "classification" | "retention" | "apps" | "export" | "audit" | "roles" | "terms" | "banner" | "federation" | "directory";
@@ -79,7 +80,7 @@ const GROUPS: { title: string; items: Section[] }[] = [
   {
     title: "Security",
     items: [
-      { key: "security", label: "Authentication", icon: Lock, blurb: "Two-factor authentication, session length, sign-out and the IP allowlist." },
+      { key: "security", label: "Authentication", icon: Lock, blurb: "Two-factor authentication, session length, sign-out, the IP allowlist and huddles." },
       { key: "classification", label: "Classification", icon: Tag, blurb: "Labels like Internal or Confidential shown as a banner on channels." },
       { key: "terms", label: "Terms of service", icon: ScrollText, blurb: "Terms everyone must accept before using the workspace." },
     ],
@@ -457,6 +458,7 @@ function SecurityTab({ workspaceId }: { workspaceId: Id<"workspaces"> }) {
         </div>
       </section>
       <SessionsSection workspaceId={workspaceId} />
+      <HuddlesSection workspaceId={workspaceId} />
     </div>
   );
 }
@@ -896,6 +898,8 @@ const LABELS: Record<string, string> = {
   "compliance.export_done": "Compliance export finished",
   "compliance.export_failed": "Compliance export failed",
   "compliance.download": "Downloaded a compliance export",
+  "huddles.end": "Ended a huddle for everyone",
+  "admin.setHuddles": "Changed what huddles allow",
   "huddles.record_start": "Started recording a huddle",
   "huddles.record_stop": "Stopped recording a huddle",
   "huddles.recording_saved": "Huddle recording saved",

@@ -13,7 +13,8 @@ import { smallPicture } from "@/lib/picture";
 import { cn } from "@/lib/utils";
 import { Hint } from "@/components/hint";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useCurrentHuddle, useHuddle, useLeaveHuddle } from "@/features/extra/api";
+import { useCurrentHuddle, useHuddle, useHuddlePolicy, useLeaveHuddle } from "@/features/extra/api";
+import { EndHuddleButton } from "./end-huddle";
 import { useCurrentMember } from "@/features/members/api/use-current-member";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import {
@@ -284,6 +285,9 @@ export function HuddleView() {
   const { data: huddle } = useHuddle({ channelId: current?.channelId, conversationId: current?.conversationId });
   const { data: me } = useCurrentMember({ workspaceId });
   const { mutate: leave } = useLeaveHuddle();
+  const policy = useHuddlePolicy({ workspaceId });
+  const audioOff = policy?.audio === false;
+  const videoOff = policy?.video === false;
   const mic = useSyncExternalStore(micStore.subscribe, micStore.get, micStore.server);
   const [now, setNow] = useState(() => Date.now());
   const [chatOpen, setChatOpen] = useState(false);
@@ -380,6 +384,12 @@ export function HuddleView() {
       )}
       {mic.error && <p className="bg-amber-500/10 px-4 py-2 text-center text-sm text-amber-300">Audio: {mic.error}</p>}
 
+      {(audioOff || videoOff) && (
+        <p className="bg-white/5 px-4 py-2 text-center text-sm text-white/80" data-huddle-policy>
+          An admin turned {audioOff ? "microphones" : "cameras"} off for huddles.
+        </p>
+      )}
+
       <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
         {screen ? (
           <>
@@ -414,10 +424,10 @@ export function HuddleView() {
       </div>
 
       <footer className="flex shrink-0 items-center justify-center gap-3 pb-5 pt-1" data-huddle-controls>
-        <Control label={mic.muted ? "Unmute mic" : "Mute mic"} onClick={() => void toggleMute()} active={mic.muted} disabled={!!mic.error || !here}>
+        <Control label={mic.muted ? "Unmute mic" : "Mute mic"} onClick={() => void toggleMute()} active={mic.muted} disabled={!!mic.error || !here || audioOff}>
           {mic.muted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
         </Control>
-        <Control label={mic.camera ? "Turn off video" : "Turn on video"} onClick={() => void toggleCamera()} active={mic.camera} disabled={!here}>
+        <Control label={mic.camera ? "Turn off video" : "Turn on video"} onClick={() => void toggleCamera()} active={mic.camera} disabled={!here || videoOff}>
           {mic.camera ? <Video className="size-5" /> : <VideoOff className="size-5" />}
         </Control>
         <Control label={mic.sharing ? "Stop sharing" : "Share screen"} onClick={() => void toggleScreenShare()} active={mic.sharing} disabled={!here}>
@@ -474,6 +484,7 @@ export function HuddleView() {
         <Control label="Leave" onClick={() => void onLeave()} danger>
           <PhoneOff className="size-5" /> Leave
         </Control>
+        {current.canEnd && people.length > 1 && <EndHuddleButton workspaceId={workspaceId} huddleId={current._id} />}
       </footer>
     </div>
     {chatOpen && <ChatPanel chat={mic.chat} pinned={mic.pinned} people={people} onClose={toggleChat} />}

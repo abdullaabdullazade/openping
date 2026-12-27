@@ -771,7 +771,8 @@ const huddles = {
     const label = h.channelId
       ? `#${s.get("channels", h.channelId)?.name ?? ""}`
       : messageLocation({ conversationId: h.conversationId } as Doc<"messages">, member._id).label;
-    return { ...h, label, memberCount: h.memberIds.length };
+    const canEnd = !!h.conversationId || member.role === "admin" || h.memberIds[0] === member._id;
+    return { ...h, label, memberCount: h.memberIds.length, canEnd };
   }),
   join: mutation((args: { workspaceId: Id<"workspaces">; channelId?: Id<"channels">; conversationId?: Id<"conversations"> }) => {
     const member = requireMember(args.workspaceId);
@@ -791,6 +792,16 @@ const huddles = {
       memberIds: [member._id],
     });
   }),
+  /** Ends it for everyone in it. */
+  end: mutation((args: { workspaceId: Id<"workspaces">; huddleId: Id<"huddles"> }) => {
+    requireMember(args.workspaceId);
+    const d = s.getDb();
+    d.huddles = d.huddles.filter((h) => h._id !== args.huddleId);
+    return null;
+  }),
+  /** What huddles may carry here (admin.setHuddles); both off = no huddles. */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  policy: query((_: { workspaceId: Id<"workspaces"> }): { audio: boolean; video: boolean } | null => ({ audio: true, video: true })),
   leave: mutation((args: { workspaceId: Id<"workspaces"> }) => {
     const member = requireMember(args.workspaceId);
     const d = s.getDb();
@@ -1026,6 +1037,10 @@ const admin = {
     (_args: { workspaceId: Id<"workspaces">; sessionHours: number | null; ipAllowlist: string[] }): boolean => serverOnly()
   ),
   /** ends every session of that person (they sign in again) */
+  /** both off: huddles in progress end and nobody can start one */
+  setHuddles: mutation(
+    (_args: { workspaceId: Id<"workspaces">; audio: boolean; video: boolean }): { audio: boolean; video: boolean } => serverOnly()
+  ),
   /** a temporary password, returned once */
   resetPassword: mutation((_args: { workspaceId: Id<"workspaces">; memberId: Id<"members"> }): { password: string } => serverOnly()),
   signOutMember: mutation((_args: { workspaceId: Id<"workspaces">; memberId: Id<"members"> }): boolean => serverOnly()),

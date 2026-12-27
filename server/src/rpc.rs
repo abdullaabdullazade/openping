@@ -3740,14 +3740,15 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                    JOIN huddle_participants hp ON hp.huddle_id = h.id WHERE hp.member_id = $1"#,
             ).bind(&me.id).fetch_optional(c.db).await?;
             let Some((id, created, ws, ch, cv)) = h else { return q(Value::Null) };
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM huddle_participants WHERE huddle_id = $1")
-                .bind(&id).fetch_one(c.db).await?;
+            let people: Vec<String> = sqlx::query_scalar("SELECT member_id FROM huddle_participants WHERE huddle_id = $1 ORDER BY joined_at, member_id")
+                .bind(&id).fetch_all(c.db).await?;
+            let can_end = may_end_huddle(&me, cv.is_some(), &people);
             let label = match (&ch, &cv) {
                 (Some(ch), _) => format!("#{}", c.channel(ch).await?.map(|x| x.name).unwrap_or_default()),
                 (None, Some(cv)) => c.dm_location(cv, &me.id).await?["label"].as_str().unwrap_or("").to_string(),
                 _ => String::new(),
             };
-            q(json!({ "_id": id, "_creationTime": created, "workspaceId": ws, "channelId": ch, "conversationId": cv, "label": label, "memberCount": count }))
+            q(json!({ "_id": id, "_creationTime": created, "workspaceId": ws, "channelId": ch, "conversationId": cv, "label": label, "memberCount": people.len(), "canEnd": can_end }))
         }
         "huddles.join" => {
             #[derive(Deserialize)]
@@ -3769,6 +3770,10 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             }
             let mut tx = c.db.begin().await?;
             leave_huddles(&mut tx, &me.id).await?;
+            // read under the huddles lock, so none slips in while an admin turns them off
+            if huddle_policy(&mut *tx, &a.workspace_id).await?.off() {
+                return Err(bad("Huddles are turned off in this workspace"));
+            }
             let existing: Option<String> = sqlx::query_scalar("SELECT id FROM huddles WHERE channel_id = $1 OR conversation_id = $2")
                 .bind(&a.channel_id).bind(&a.conversation_id).fetch_optional(&mut *tx).await?;
             let hid = match existing {
@@ -3807,6 +3812,69 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             for_workspace(Value::Null, &a.workspace_id, crate::realtime::HUDDLE_QUERIES)
         }
         // Credentials for the huddle's audio room on the self-hosted LiveKit.
+        // close the call for everyone in it
+        "huddles.end" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A { workspace_id: String, huddle_id: String }
+            let a: A = args(a)?;
+            let me = c.require_member(&a.workspace_id).await?;
+            let mut tx = c.db.begin().await?;
+            crate::realtime::lock_huddles(&mut tx).await?;
+            let people: Vec<String> = sqlx::query_scalar(
+                "SELECT p.member_id FROM huddle_participants p JOIN huddles h ON h.id = p.huddle_id
+                  WHERE h.id = $1 AND h.workspace_id = $2 ORDER BY p.joined_at, p.member_id",
+            ).bind(&a.huddle_id).bind(&a.workspace_id).fetch_all(&mut *tx).await?;
+            // (already over: nothing to do)
+            if !people.is_empty() {
+                let dm: bool = sqlx::query_scalar("SELECT conversation_id IS NOT NULL FROM huddles WHERE id = $1")
+                    .bind(&a.huddle_id).fetch_one(&mut *tx).await?;
+                if !may_end_huddle(&me, dm, &people) {
+                    return Err(ApiError::Forbidden("Only the person who started the huddle or an admin in it can end it for everyone".into()));
+                }
+                sqlx::query("DELETE FROM huddles WHERE id = $1").bind(&a.huddle_id).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            if !people.is_empty() {
+                livekit::close_rooms(c.st, vec![a.huddle_id]);
+            }
+            for_workspace(Value::Null, &a.workspace_id, crate::realtime::HUDDLE_QUERIES)
+        }
+        "huddles.policy" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A { workspace_id: String }
+            let a: A = args(a)?;
+            if c.member_of(&a.workspace_id).await?.is_none() {
+                return q(Value::Null);
+            }
+            q(huddle_policy(c.db, &a.workspace_id).await?)
+        }
+        "admin.setHuddles" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A { workspace_id: String, #[serde(flatten)] policy: livekit::Policy }
+            let a: A = args(a)?;
+            c.require(&a.workspace_id, Perm::ManageSecurity).await?;
+            let mut tx = c.db.begin().await?;
+            crate::realtime::lock_huddles(&mut tx).await?;
+            sqlx::query("UPDATE workspaces SET huddle_audio = $2, huddle_video = $3 WHERE id = $1")
+                .bind(&a.workspace_id).bind(a.policy.audio).bind(a.policy.video).execute(&mut *tx).await?;
+            if a.policy.off() {
+                let ended: Vec<String> = sqlx::query_scalar("DELETE FROM huddles WHERE workspace_id = $1 RETURNING id")
+                    .bind(&a.workspace_id).fetch_all(&mut *tx).await?;
+                tx.commit().await?;
+                livekit::close_rooms(c.st, ended);
+            } else {
+                let people: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT p.huddle_id, p.member_id FROM huddle_participants p JOIN huddles h ON h.id = p.huddle_id WHERE h.workspace_id = $1",
+                ).bind(&a.workspace_id).fetch_all(&mut *tx).await?;
+                tx.commit().await?;
+                livekit::restrict(c.st, people, a.policy);
+            }
+            let changed = [crate::realtime::HUDDLE_QUERIES, &["huddles.policy"]].concat();
+            for_workspace(a.policy, &a.workspace_id, &changed)
+        }
         "huddles.token" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -3818,9 +3886,10 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let Some(hid) = hid else { return Err(bad("Not in a huddle")) };
             let name = c.user_of_member(&me.id).await?.and_then(|u| u.name).unwrap_or_default();
             let cfg = &c.st.cfg;
-            let room = format!("huddle-{hid}");
-            let token = livekit::token(&cfg.livekit_key, &cfg.livekit_secret, &room, &me.id, &name)?;
-            q(json!({ "url": cfg.livekit_url, "token": token, "room": room }))
+            let room = livekit::room(&hid);
+            let policy = huddle_policy(c.db, &a.workspace_id).await?;
+            let token = livekit::token(&cfg.livekit_key, &cfg.livekit_secret, &room, &me.id, &name, policy)?;
+            q(json!({ "url": cfg.livekit_url, "token": token, "room": room, "audio": policy.audio }))
         }
 
         // ---- unread state
@@ -4656,6 +4725,16 @@ async fn ring_huddle(c: &Ctx<'_>, me: &str, hid: &str, ws: &str, channel: Option
     });
     c.st.hub.publish_direct(c.db, &callees, ring).await;
     Ok(())
+}
+
+/// Who can end a huddle for everyone in it: either side of a DM; in a channel
+/// whoever has been in it longest (the starter, until they leave) or an admin.
+fn may_end_huddle(me: &MemberRow, dm: bool, people: &[String]) -> bool {
+    people.contains(&me.id) && (dm || me.role == "admin" || people.first() == Some(&me.id))
+}
+
+async fn huddle_policy(db: impl sqlx::PgExecutor<'_>, ws: &str) -> ApiResult<livekit::Policy> {
+    Ok(sqlx::query_as("SELECT huddle_audio AS audio, huddle_video AS video FROM workspaces WHERE id = $1").bind(ws).fetch_one(db).await?)
 }
 
 async fn leave_huddles(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, member_id: &str) -> ApiResult<()> {
