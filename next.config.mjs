@@ -37,6 +37,8 @@ const nextConfig = {
   // the floating dev badge sits on top of the account button
   devIndicators: false,
   // stack traces from crash reports (client-errors.log) map back to the source
+  // the server image (deploy/web.Dockerfile) carries only what it needs
+  output: process.env.STANDALONE ? "standalone" : undefined,
   productionBrowserSourceMaps: true,
   async headers() {
     return [{ source: "/((?!api/).*)", headers: securityHeaders }];

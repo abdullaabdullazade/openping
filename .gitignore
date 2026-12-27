@@ -30,3 +30,6 @@ lint.out
 # local IDE metadata
 /.openidea/
 /load-results/
+
+# deploy/package.sh
+/release/

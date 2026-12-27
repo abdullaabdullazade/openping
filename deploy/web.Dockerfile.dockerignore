@@ -1,0 +1,10 @@
+*
+!package.json
+!package-lock.json
+!next.config.mjs
+!postcss.config.mjs
+!tailwind.config.ts
+!tsconfig.json
+!components.json
+!src
+!public

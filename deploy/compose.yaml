@@ -1,0 +1,97 @@
+# OpenPing on one server. Started by manage.sh, which writes .env.
+name: openping
+# Without a limit the logs would fill the disk one day.
+x-logging: &logging { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+x-common: &common
+  restart: unless-stopped
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+services:
+  db:
+    <<: *common
+    image: postgres:17-alpine
+    command: [postgres, -c, shared_buffers=512MB, -c, effective_cache_size=2GB, -c, work_mem=16MB, -c, jit=off]
+    shm_size: 256m
+    environment: { POSTGRES_USER: openping, POSTGRES_DB: openping, POSTGRES_PASSWORD: "${DB_PASSWORD:?run manage.sh install}" }
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "openping"], interval: 5s, retries: 30 }
+
+  api:
+    <<: *common
+    image: openping-server:latest
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      APP_ENV: production
+      SEED_DEMO: "false"
+      COOKIE_SECURE: "true"
+      DATABASE_URL: "postgres://openping:${DB_PASSWORD}@db/openping"
+      JWT_SECRET: "${JWT_SECRET}"
+      ALLOWED_ORIGINS: "https://${ADDRESS}"
+      UPLOAD_DIR: /var/lib/openping/data
+      UPLOAD_MAX_MB: "${UPLOAD_MAX_MB:-25}"
+      LIVEKIT_API_KEY: openping
+      LIVEKIT_API_SECRET: "${LIVEKIT_SECRET}"
+      LIVEKIT_PUBLIC_URL: "wss://${ADDRESS}/livekit"
+      LIVEKIT_API_URL: http://livekit:7880
+      # only the front reaches this container, and it writes the visitor's address itself
+      TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    # more settings (SSO, LDAP, antivirus, ...): server.env, see docs/OPERATIONS.md
+    env_file: [{ path: server.env, required: false }]
+    volumes: ["uploads:/var/lib/openping/data"]
+    cap_drop: [ALL]
+    # the first start of a version may change the tables of a large database
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/4200 && printf 'GET /api/health HTTP/1.0\r\n\r\n' >&3 && grep -q ok <&3"]
+      interval: 5s
+      retries: 10
+      start_period: 15m
+      start_interval: 1s
+
+  web:
+    <<: *common
+    image: openping-web:latest
+    depends_on: { api: { condition: service_healthy } }
+    cap_drop: [ALL]
+    healthcheck: { test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/build-id').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"], interval: 10s, retries: 6, start_period: 1m, start_interval: 1s }
+
+  # Voice and video. Signalling goes through the front (/livekit); the media
+  # itself needs UDP 7882, or TCP 7881 where UDP is blocked.
+  livekit:
+    <<: *common
+    image: livekit/livekit-server:latest
+    environment:
+      LIVEKIT_KEYS: "openping: ${LIVEKIT_SECRET}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+          node_ip: ${NODE_IP}
+        room:
+          empty_timeout: 60
+        logging:
+          level: warn
+    ports: ["7881:7881", "7882:7882/udp"]
+
+  front:
+    <<: *common
+    image: caddy:2-alpine
+    depends_on: { web: { condition: service_healthy } }
+    environment: { SITE: "${SITE}", TLS: "${TLS:-internal}" }
+    ports: ["${HTTPS_PORT:-443}:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro,z", "./certs:/certs:ro,z", "caddy:/data"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE] # the port, and a key only its owner may read
+
+  backup:
+    <<: *common
+    image: postgres:17-alpine
+    depends_on: { db: { condition: service_healthy } }
+    entrypoint: [sh, /backup.sh]
+    environment: { PGHOST: db, PGUSER: openping, PGDATABASE: openping, PGPASSWORD: "${DB_PASSWORD}", TZ: "${TZ:-UTC}", HOUR: "${BACKUP_HOUR:-2}", KEEP: "${BACKUP_KEEP:-14}" }
+    volumes: ["./backup.sh:/backup.sh:ro,z", "./backups:/backups:z", "uploads:/uploads:ro"]
+volumes:
+  db:
+  uploads:
+  caddy:

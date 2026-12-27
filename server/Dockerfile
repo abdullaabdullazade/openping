@@ -9,7 +9,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 openping
+    && useradd --system --uid 10001 openping && install -d -o openping /var/lib/openping/data
 COPY --from=build /src/target/release/openping-server /usr/local/bin/openping-server
 USER openping
 WORKDIR /var/lib/openping

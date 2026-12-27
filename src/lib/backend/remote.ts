@@ -7,7 +7,7 @@
 // the named queries whose args point at the place that changed. Deltas
 // (`delta`, see delta.ts) update cached unread.get / channels.get in place.
 
-import { WS_URL } from "./mode";
+import { wsUrl } from "./mode";
 import { covers, type Scope } from "./scope";
 import { concerns, applyToQuery, forgetRead, isDelta, trackUnread, unreadView, type UnreadTrack } from "./delta";
 
@@ -424,7 +424,7 @@ export function ensureSocket() {
     try {
       const { ticket } = await rpcAuth<{ ticket: string }>("ws-ticket");
       // what this client applies: "delta" is all that older nodes know
-      const ws = new WebSocket(`${WS_URL}?ticket=${encodeURIComponent(ticket)}&caps=delta,facts`);
+      const ws = new WebSocket(`${wsUrl()}?ticket=${encodeURIComponent(ticket)}&caps=delta,facts`);
       socket = ws;
       deltaCaps = false;
       ws.onopen = () => {

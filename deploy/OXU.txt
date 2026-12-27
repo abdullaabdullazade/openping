@@ -1,0 +1,44 @@
+OPENPING - SERVERE QURMAQ
+
+Serverde lazimdir: Linux (x86_64), Docker, Docker Compose, SSH.
+Internet lazim deyil: butun proqramlar bu diskdedir.
+
+1. CD diski ac ve send-to-server.bat faylina iki defe klikle.
+2. Suallara cavab ver: server unvani, istifadeci, SSH portu, saytin adi ve portu.
+   Novbeti defe cavablar hazir yazilmis olur, Enter basmaq kifayetdir.
+3. Serverin parolunu iki defe yaz (sudo da sorusa biler).
+4. Sonda cixan https unvanini ac ve ilk hesabi yarat.
+   Workspace-i kim yaradirsa, admin o olur.
+
+FIREWALL-DA ACILMALIDIR
+
+  TCP 443   sayt (basqa port secmisense, o)
+  UDP 7882  zenglerin sesi ve goruntusu
+  TCP 7881  UDP bagli olanda zengler ucun ehtiyat yol
+
+SERTIFIKAT
+
+Sirketin sertifikati varsa, serverde openping/certs/ qovluguna site.crt ve
+site.key adi ile qoy ve .bat faylini yeniden islet. Yoxdursa, OpenPing ozu
+sertifikat yaradir; brauzer xeberdarliq etmesin deye openping/certs/root.crt
+faylini komputerlerde etibarli sertifikat kimi elave etmek lazimdir.
+
+YENI VERSIYA
+
+Yeni diskdeki .bat faylini eyni cavablarla islet. Evvelce backup yazilir,
+mesajlar ve fayllar qalir. Sayt bir nece saniye baglanir.
+
+SERVERDE (openping qovlugunda)
+
+  ./manage.sh status    ne isleyir
+  ./manage.sh logs      jurnal
+  ./manage.sh backup    indi backup yaz (her gece ozu de yazilir)
+  ./manage.sh restore backups/FAYL.dump
+
+backups/ qovlugunu ve .env faylini basqa yere de kocur: server xarab olsa,
+yalniz onlarla berpa etmek olar.
+
+ZENGLER
+
+Xett zeifdirse: Admin console, Authentication, Huddles. Kamera ve mikrofon
+ayri-ayri sondurulur, ikisi de sonende zeng olmur.

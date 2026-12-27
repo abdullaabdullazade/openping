@@ -1,0 +1,28 @@
+# SITE and TLS come from .env (manage.sh).
+{
+	# Browsers send no name when the site is opened by its address.
+	default_sni {$SITE}
+	# Whoever forgets https:// is led to it, also on a port of its own.
+	auto_https disable_redirects
+	servers :443 {
+		listener_wrappers {
+			http_redirect
+			tls
+		}
+	}
+}
+https://{$SITE} {
+	tls {$TLS}
+	encode zstd gzip
+	# metrics are for the server itself
+	respond /api/metrics 404
+	handle /api/* {
+		reverse_proxy api:4200
+	}
+	handle_path /livekit/* {
+		reverse_proxy livekit:7880
+	}
+	handle {
+		reverse_proxy web:4100
+	}
+}
