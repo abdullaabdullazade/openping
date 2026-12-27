@@ -123,19 +123,21 @@ await step("Message events are scoped: that channel's queries, not a full refres
   return Array.isArray(e.only) && e.only.includes("messages.get") && e.only.includes("unread.get") && !e.only.includes("members.get") && !e.delta;
 });
 
-await step("Delta clients on the other node get unread / lastActivity facts instead of refetching", async () => {
-  const d = await socket(B, ayselB, "aysel@B (deltas)", "delta");
+await step("Delta clients on the other node get facts and the message itself instead of refetching", async () => {
+  const d = await socket(B, ayselB, "aysel@B (deltas)", "delta,facts");
   try {
     const hello = await waitFor(d, (e) => e.type === "hello");
-    if (!hello.caps?.includes("delta")) throw new Error("node B did not offer deltas");
+    if (!hello.caps?.includes("facts")) throw new Error("node B did not offer deltas");
     d.events.length = 0;
     const id = await rpc(A, demoA, "messages.create", { workspaceId: WS, channelId: "c_0", body: delta(`delta ${Date.now()}`) });
     const e = await waitFor(d, (e) => e.type === "invalidate" && e.scope?.channelId === "c_0" && Array.isArray(e.delta));
     const msg = e.delta.find((x) => x.kind === "message");
     const act = e.delta.find((x) => x.kind === "activity");
+    const posted = e.delta.find((x) => x.kind === "posted");
     console.log(`      only: ${e.only.join(", ")}; delta: ${e.delta.map((x) => x.kind).join(", ")}`);
     return msg?.id === id && msg.target === "c_0" && msg.mention === false && act?.channelId === "c_0" &&
-      !e.only.includes("unread.get") && !e.only.includes("channels.get") && e.only.includes("messages.get");
+      posted?.message._id === id &&
+      !["unread.get", "channels.get", "messages.get"].some((q) => e.only.includes(q));
   } finally {
     d.ws.close();
   }

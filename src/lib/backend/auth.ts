@@ -70,6 +70,9 @@ function finishSignIn() {
 }
 
 /** Ends every other session of this account; this browser stays signed in. */
+/** What still has to reach the server while the session is valid. */
+export const beforeSignOut = new Set<() => Promise<unknown> | undefined>();
+
 async function signOutOthers() {
   await rpcAuth("signout-others");
 }
@@ -80,6 +83,7 @@ async function remoteSignOut() {
   } catch {
     /* private mode */
   }
+  await Promise.allSettled([...beforeSignOut].map((f) => f()));
   await rpcAuth("signout").catch(() => {});
   closeSocket();
   clearCache();

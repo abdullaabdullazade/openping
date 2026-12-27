@@ -23,7 +23,7 @@ use crate::{
     AppState,
 };
 use crate::perms::Perm;
-use crate::realtime::{Change, Part, Scope, To};
+use crate::realtime::{Change, Delta, Obj, Part, Scope, To};
 
 mod governance;
 
@@ -293,6 +293,75 @@ fn m(value: impl Serialize, ws: &str) -> ApiResult<Out> {
 fn for_users(value: impl Serialize, ws: &str, users: Vec<String>, only: &[&str]) -> ApiResult<Out> {
     scoped(value, ws, Some(Change::for_users(ws, users, only)))
 }
+/// The guests of a workspace. They see only the people they share a channel
+/// with, so they are never sent facts about someone: they ask.
+async fn guests_of(db: &PgPool, ws: &str) -> ApiResult<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT user_id FROM members WHERE workspace_id = $1 AND role = 'guest'").bind(ws).fetch_all(db).await?)
+}
+
+/// Every query that shows people's names, photos or statuses.
+const PEOPLE_QUERIES: &[&str] = &[
+    "members.get", "members.getById", "members.current", "users.current", "messages.get", "messages.getById", "messages.sent",
+    "threads.list", "activity.get", "dms.list", "saved.list", "files.get", "pins.list", "unread.messages", "search.messages",
+    "huddles.get",
+];
+
+/// A mutation of a member's own fields (names as the client sees them): delta
+/// clients change them wherever they show, without refetching anything.
+async fn person_changed(db: &PgPool, member_id: &str, ws: &str, member: &[&str], user: &[&str]) -> ApiResult<Out> {
+    let row: MemberRow = sqlx::query_as("SELECT * FROM members WHERE id = $1").bind(member_id).fetch_one(db).await?;
+    let of: UserRow = sqlx::query_as(&format!("SELECT {USER_COLS} FROM users WHERE id = $1")).bind(&row.user_id).fetch_one(db).await?;
+    let user_id = row.user_id.clone();
+    // a missing field (no photo) is sent as null
+    let pick = |v: Value, fields: &[&str]| Obj::new(&fields.iter().map(|f| (f.to_string(), v[*f].clone())).collect::<serde_json::Map<_, _>>().into());
+    let person = Delta::Person {
+        member_id: member_id.to_string(),
+        user_id,
+        member: pick(json!(row.fresh()), member),
+        user: pick(json!(of), user),
+    };
+    let change = Change {
+        ws: ws.to_string(),
+        parts: vec![
+            Part::with_facts(To::NonGuests, PEOPLE_QUERIES, person),
+            Part::new(To::Users(guests_of(db, ws).await?), PEOPLE_QUERIES),
+        ],
+        author_covered: PEOPLE_QUERIES.iter().map(|q| q.to_string()).collect(),
+        ..Default::default()
+    };
+    scoped(member_id, ws, Some(change))
+}
+
+/// Someone joined the workspace: they refetch everything, the others add them
+/// to their lists. `None` for a guest, who isn't in everyone's lists.
+pub async fn member_joined(db: &PgPool, ws: &str, member_id: &str) -> ApiResult<Option<Change>> {
+    let row: MemberRow = sqlx::query_as("SELECT * FROM members WHERE id = $1").bind(member_id).fetch_one(db).await?;
+    if row.role == "guest" {
+        return Ok(None);
+    }
+    let user: UserRow = sqlx::query_as(&format!("SELECT {USER_COLS} FROM users WHERE id = $1")).bind(&row.user_id).fetch_one(db).await?;
+    let channels: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT cm.channel_id, (SELECT count(*) FROM channel_members x WHERE x.channel_id = cm.channel_id)
+           FROM channel_members cm WHERE cm.member_id = $1",
+    )
+    .bind(member_id).fetch_all(db).await?;
+    let guests = guests_of(db, ws).await?;
+    let lists = ["members.get", "dms.list", "channels.get", "channels.getById", "channels.members"];
+    let refresh_users = vec![row.user_id.clone()];
+    let mut member = json!(row.fresh());
+    member["user"] = json!(user);
+    Ok(Some(Change {
+        ws: ws.to_string(),
+        parts: vec![
+            Part::with_facts(To::NonGuests, &lists, Delta::Joined { member: Obj::new(&member), channels }),
+            Part::new(To::Users(guests), &lists),
+        ],
+        members_changed: true,
+        refresh_users,
+        ..Default::default()
+    }))
+}
+
 /// A mutation everyone sees, in just these queries.
 fn for_workspace(value: impl Serialize, ws: &str, only: &[&str]) -> ApiResult<Out> {
     scoped(value, ws, Some(Change::for_workspace(ws, only)))
@@ -442,6 +511,23 @@ impl Ctx<'_> {
         Ok(Some(Change { ws: ws.to_string(), scope: Some(scope), parts, ..Default::default() }))
     }
 
+    /// A new top-level message for whoever is in the channel / DM (`change`
+    /// comes from `change_in`): delta clients add it to the list they show.
+    async fn posted_part(&self, change: &mut Change, id: &str) -> ApiResult<()> {
+        /// bigger ones are fetched by who shows them, not sent to every member
+        const MAX: usize = 16_000;
+        let Some(to) = change.parts.first().map(|p| p.to.clone()) else { return Ok(()) };
+        let Some(row) = self.message(id).await? else { return Ok(()) };
+        let (at, target) = (row.created_at, row.channel_id.clone().or(row.conversation_id.clone()));
+        let (Some(target), Some(message)) = (target, self.populate(vec![row]).await?.pop()) else { return Ok(()) };
+        let message = Obj::new(&message);
+        if message.size() <= MAX {
+            change.parts.push(Part::with_facts(to, &["messages.get"], Delta::Posted { target, id: id.to_string(), at, message }));
+            change.author_covered.push("messages.get".into());
+        }
+        Ok(())
+    }
+
     async fn bookmarks_changed(&self, value: impl Serialize, ws: &str, channel: Option<String>, conv: Option<String>) -> ApiResult<Out> {
         let only = ["bookmarks.list"];
         // the same precedence as target_access: a channel wins
@@ -487,7 +573,6 @@ impl Ctx<'_> {
         (id, at, channel, conv): (String, i64, Option<String>, Option<String>),
         read_at: Option<(String, i64)>,
     ) -> ApiResult<()> {
-        use crate::realtime::Delta;
         let Some(target) = channel.clone().or(conv) else { return Ok(()) };
         let Some(members) = change.parts.first().map(|p| p.to.clone()) else { return Ok(()) };
         debug_assert!(matches!((&members, &channel), (To::Channel(_), Some(_)) | (To::Users(_), None)));
@@ -1481,6 +1566,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             if my_email.to_lowercase() != email {
                 return Err(bad(&format!("This invitation is for {email}")));
             }
+            let mut joined = None;
             if c.member_lax(&ws).await?.is_none() {
                 let member = new_id();
                 let mut tx = c.db.begin().await?;
@@ -1499,9 +1585,14 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     ).bind(&ws).bind(&member).bind(now_ms()).execute(&mut *tx).await?;
                 }
                 tx.commit().await?;
+                joined = Some(member);
             }
             sqlx::query("UPDATE invites SET accepted_at = $2 WHERE token = $1").bind(&a.token).bind(now_ms()).execute(c.db).await?;
-            m(&ws, &ws)
+            let change = match joined {
+                Some(member) => member_joined(c.db, &ws, &member).await?,
+                None => None,
+            };
+            scoped(&ws, &ws, change)
         }
         "workspaces.join" => {
             #[derive(Deserialize)]
@@ -1536,7 +1627,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             .bind(&a.workspace_id).bind(&member).bind(now_ms())
             .execute(&mut *tx).await?;
             tx.commit().await?;
-            m(&a.workspace_id, &a.workspace_id)
+            scoped(&a.workspace_id, &a.workspace_id, member_joined(c.db, &a.workspace_id, &member).await?)
         }
         "workspaces.newJoinCode" => {
             #[derive(Deserialize)]
@@ -1969,9 +2060,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             sqlx::query("UPDATE members SET status_emoji = $2, status_text = $3, status_expires_at = $4 WHERE id = $1")
                 .bind(&me.id).bind(emoji).bind(text).bind(a.expires_at)
                 .execute(c.db).await?;
-            // messages show their author's status next to the name
-            let shown = ["members.get", "members.getById", "members.current", "messages.get", "messages.getById", "threads.list"];
-            for_workspace(&me.id, &a.workspace_id, &shown)
+            person_changed(c.db, &me.id, &a.workspace_id, &["statusEmoji", "statusText", "statusExpiresAt"], &[]).await
         }
         "members.setAway" => {
             #[derive(Deserialize)]
@@ -1980,7 +2069,8 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let a: A = args(a)?;
             let me = c.require_member(&a.workspace_id).await?;
             sqlx::query("UPDATE members SET away = $2 WHERE id = $1").bind(&me.id).bind(a.away).execute(c.db).await?;
-            for_workspace(&me.id, &a.workspace_id, &["members.get", "members.getById", "members.current", "presence.get"])
+            crate::realtime::presence_changed(c.st, &me.user_id);
+            person_changed(c.db, &me.id, &a.workspace_id, &["away"], &[]).await
         }
         // ---- Slack "Pause notifications" (do not disturb)
         "dnd.get" => {
@@ -2106,13 +2196,15 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 }
                 sqlx::query("UPDATE members SET title = $2 WHERE id = $1").bind(&me.id).bind(t).execute(c.db).await?;
             }
-            // name shows everywhere: refresh every workspace this person is in
-            let wss: Vec<String> = sqlx::query_scalar("SELECT workspace_id FROM members WHERE user_id = $1")
-                .bind(&me.user_id).fetch_all(c.db).await?;
-            for ws in wss.iter().filter(|w| **w != a.workspace_id) {
-                c.st.hub.publish(c.db, ws, &[], None).await;
+            // name and photo show everywhere, in every workspace this person is in
+            let others: Vec<(String, String)> = sqlx::query_as("SELECT id, workspace_id FROM members WHERE user_id = $1 AND id <> $2")
+                .bind(&me.user_id).bind(&me.id).fetch_all(c.db).await?;
+            for (id, ws) in others {
+                if let Some(change) = person_changed(c.db, &id, &ws, &["title"], &["name", "image"]).await?.scoped {
+                    c.st.hub.publish_change(c.db, &change).await;
+                }
             }
-            m(&me.id, &a.workspace_id)
+            person_changed(c.db, &me.id, &a.workspace_id, &["title"], &["name", "image"]).await
         }
         "members.get" | "members.getById" => {
             #[derive(Deserialize)]
@@ -2790,6 +2882,9 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 c.unread_parts(ch, &me, &text, counted, read_at).await?;
             }
             if let Some(ch) = change.as_mut() {
+                if a.parent_message_id.is_none() {
+                    c.posted_part(ch, &id).await?;
+                }
                 ch.parts.push(Part::new(To::Users(vec![me.user_id.clone()]), &["messages.sent"]));
             }
             // a reply shows in the Activity of whoever started the thread
@@ -3433,7 +3528,8 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let mentions: Vec<MessageRow> = sqlx::query_as(&format!(
                 r#"SELECT {MSG_COLS} FROM messages WHERE workspace_id = $1 AND member_id <> $2
                    AND text LIKE '%@%' -- messages_mention_idx
-                   AND (lower(text) LIKE '%@' || $3 || '%' OR lower(text) LIKE '%@channel%' OR lower(text) LIKE '%@here%')
+                   -- || '': not the trigram index, where every "here" would match first
+                   AND (lower(text || '') LIKE '%@' || $3 || '%' OR lower(text || '') LIKE '%@channel%' OR lower(text || '') LIKE '%@here%')
                    ORDER BY created_at DESC LIMIT 100"#
             )).bind(&a.workspace_id).bind(&me.id).bind(&first).fetch_all(c.db).await?;
             let mentions: Vec<MessageRow> = mentions

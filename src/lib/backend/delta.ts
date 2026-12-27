@@ -1,7 +1,12 @@
 // Realtime deltas (server/src/realtime.rs `Delta`): small facts the server
-// pushes so clients update their cached unread.get / channels.get in place
-// instead of refetching them on every message. No imports: also loaded by
-// node (e2e/realtime-delta.test.mjs, e2e/load/realtime-load.mjs).
+// pushes so clients update their cached queries in place instead of
+// refetching them. No imports: also loaded by node
+// (e2e/realtime-delta.test.mjs, e2e/load/realtime-load.mjs).
+//
+// Two families. `message` / `read` / `activity` keep unread.get and
+// channels.get; the rest ("facts") carry new values as the server's own
+// answers would show them: a new message, who came online, a changed name or
+// status, a new colleague.
 //
 // unread.get answers { [channel or DM id]: { unread, mentions, last } } for
 // targets with unread top-level messages from others (`last`: the newest one
@@ -15,7 +20,14 @@
 export type Delta =
   | { kind: "message"; target: string; id: string; at: number; mention: boolean }
   | { kind: "read"; target: string; at: number }
-  | { kind: "activity"; channelId: string; at: number };
+  | { kind: "activity"; channelId: string; at: number }
+  | { kind: "posted"; target: string; id: string; at: number; message: Obj }
+  | { kind: "presence"; on: string[]; off: string[] }
+  | { kind: "person"; memberId: string; userId: string; member: Obj; user: Obj }
+  | { kind: "joined"; member: Obj; channels: [id: string, memberCount: number][] };
+
+type Obj = Record<string, unknown>;
+type Fact = Extract<Delta, { kind: "posted" | "presence" | "person" | "joined" }>;
 
 export type UnreadEntry = { unread: number; mentions: number; last?: number };
 export type UnreadMap = Record<string, UnreadEntry>;
@@ -35,13 +47,19 @@ export type UnreadTrack = {
 /** Messages counted between two refetches, per target (bounded memory). */
 const MAX_ADDED = 5000;
 
+const isObj = (x: unknown): x is Obj => !!x && typeof x === "object" && !Array.isArray(x);
+
 export const isDelta = (d: unknown): d is Delta => {
-  if (!d || typeof d !== "object") return false;
-  const x = d as Record<string, unknown>;
+  if (!isObj(d)) return false;
+  const x = d;
+  if (x.kind === "presence") return Array.isArray(x.on) && Array.isArray(x.off);
+  if (x.kind === "person") return typeof x.memberId === "string" && typeof x.userId === "string" && isObj(x.member) && isObj(x.user);
+  if (x.kind === "joined") return isObj(x.member) && isObj(x.member.user) && Array.isArray(x.channels);
   if (typeof x.at !== "number") return false;
   if (x.kind === "message") return typeof x.target === "string" && typeof x.id === "string" && typeof x.mention === "boolean";
   if (x.kind === "read") return typeof x.target === "string";
   if (x.kind === "activity") return typeof x.channelId === "string";
+  if (x.kind === "posted") return typeof x.target === "string" && typeof x.id === "string" && isObj(x.message);
   return false;
 };
 
@@ -73,7 +91,7 @@ export function forgetRead(t: UnreadTrack, target?: string) {
  * read's own delta then removes it again.
  */
 export function applyUnread(t: UnreadTrack, d: Delta): "ok" | "refetch" {
-  if (d.kind === "activity") return "ok";
+  if (d.kind !== "message" && d.kind !== "read") return "ok";
   const b = t.base[d.target];
   // an answer from a server without `last` (rolling upgrade): can't dedupe
   if (b && typeof b.last !== "number") return "refetch";
@@ -131,11 +149,140 @@ export function applyActivity(list: unknown, d: Delta & { kind: "activity" }): u
   return out;
 }
 
-/** Which cached queries each kind of delta updates. */
-export const DELTA_QUERIES: Record<Delta["kind"], string> = { message: "unread.get", read: "unread.get", activity: "channels.get" };
+// ---- facts -------------------------------------------------------------------
+
+type Page = { page: Obj[]; isDone: boolean; continueCursor: string };
+type PageArgs = { channelId?: string; conversationId?: string; parentMessageId?: string; paginationOpts?: { numItems: number; cursor: string | null; endCursor?: string } };
+
+/** messages.get, the newest page: put the message on top, as a refetch would. */
+function applyPosted(data: unknown, args: PageArgs, d: Fact & { kind: "posted" }): unknown {
+  const { page, isDone } = (data ?? {}) as Page;
+  const opts = args.paginationOpts;
+  if (!Array.isArray(page) || !opts) return "refetch";
+  if (page.some((m) => m._id === d.id)) return data;
+  // two at once can arrive in either order: let the server sort them
+  if (page.length && (page[0]._creationTime as number) >= d.at) return "refetch";
+  const next = [d.message, ...page];
+  if (next.length <= opts.numItems) {
+    return { page: next, isDone, continueCursor: page.length ? (data as Page).continueCursor : `${d.at}_${d.id}` };
+  }
+  if (opts.endCursor) return "refetch"; // full: the page gets split (pages.ts)
+  next.pop();
+  const last = next[next.length - 1];
+  return { page: next, isDone: false, continueCursor: `${last._creationTime}_${last._id}` };
+}
+
+function applyPresence(data: unknown, d: Fact & { kind: "presence" }): unknown {
+  if (!Array.isArray(data)) return "refetch";
+  const now = new Set<string>(data);
+  const before = now.size;
+  const on = d.on.filter((id) => !now.has(id));
+  d.on.forEach((id) => now.add(id));
+  const gone = d.off.filter((id) => now.delete(id));
+  return !on.length && !gone.length && now.size === before ? data : [...now];
+}
+
+/** Change a person wherever the answer shows them; same objects elsewhere. */
+function applyPerson(x: unknown, d: Fact & { kind: "person" }): unknown {
+  if (Array.isArray(x)) {
+    let same = true;
+    const out = x.map((v) => {
+      const n = applyPerson(v, d);
+      if (n !== v) same = false;
+      return n;
+    });
+    return same ? x : out;
+  }
+  if (!isObj(x)) return x;
+  let out = x;
+  for (const [k, v] of Object.entries(x)) {
+    if (!v || typeof v !== "object") continue;
+    // posted by an app: `user` shows the app's name, not the person's
+    if (k === "user" && x.appName) continue;
+    const n = applyPerson(v, d);
+    if (n !== v) {
+      if (out === x) out = { ...x };
+      out[k] = n;
+    }
+  }
+  if (x._id === d.memberId && x.userId === d.userId) return { ...out, ...d.member };
+  if (x._id === d.userId) {
+    // the server leaves out a name or photo that isn't set
+    return Object.fromEntries(Object.entries({ ...out, ...d.user }).filter(([k, v]) => v !== null || !(k in d.user)));
+  }
+  return out;
+}
+
+/** Add a new colleague to the list the query answers. */
+function applyJoined(name: string, args: Obj, data: unknown, d: Fact & { kind: "joined" }): unknown {
+  const id = d.member._id as string;
+  const counts = new Map(d.channels);
+  if (name === "channels.getById") {
+    return isObj(data) && counts.has(args.id as string) ? { ...data, memberCount: counts.get(args.id as string) } : data;
+  }
+  if (!Array.isArray(data)) return "refetch";
+  switch (name) {
+    case "members.get":
+      return data.some((m) => m._id === id) ? data : [...data, d.member];
+    case "channels.members":
+      return !counts.has(args.id as string) || data.includes(id) ? data : [...data, id];
+    case "channels.get":
+      return data.map((c) => (counts.has(c._id) ? { ...c, memberCount: counts.get(c._id) } : c));
+    default: {
+      // dms.list: people you haven't talked to come last, by name
+      if (data.some((x) => x.memberId === id)) return data;
+      const user = d.member.user as Obj;
+      const row = { memberId: id, conversationId: null, user, lastMessage: null, lastTime: 0, lastFromMe: false };
+      const nameOf = (u: Obj) => String(u?.name ?? "");
+      const at = data.findIndex((x) => !x.lastTime && nameOf(x.user).localeCompare(nameOf(user)) > 0);
+      return at < 0 ? [...data, row] : [...data.slice(0, at), row, ...data.slice(at)];
+    }
+  }
+}
+
+function applyFact(q: DeltaQuery, data: unknown, d: Delta): unknown {
+  switch (d.kind) {
+    case "activity":
+      return applyActivity(data, d);
+    case "posted":
+      return applyPosted(data, (q.args ?? {}) as PageArgs, d);
+    case "presence":
+      return applyPresence(data, d);
+    case "person":
+      return applyPerson(data, d);
+    case "joined":
+      return applyJoined(q.name, (q.args ?? {}) as Obj, data, d);
+    default:
+      return "refetch";
+  }
+}
+
+const JOINED_QUERIES = ["members.get", "dms.list", "channels.get", "channels.getById", "channels.members"];
+
+/** Does this delta change what a cached query shows? */
+export function concerns(q: { name: string; args?: unknown }, d: Delta): boolean {
+  switch (d.kind) {
+    case "message":
+    case "read":
+      return q.name === "unread.get";
+    case "activity":
+      return q.name === "channels.get";
+    case "presence":
+      return q.name === "presence.get";
+    case "joined":
+      return JOINED_QUERIES.includes(q.name);
+    case "person":
+      return true;
+    case "posted": {
+      const a = (q.args ?? {}) as PageArgs;
+      if (q.name !== "messages.get" || a.parentMessageId || a.paginationOpts?.cursor) return false;
+      return a.channelId === d.target || a.conversationId === d.target;
+    }
+  }
+}
 
 /** A cached query as remote.ts keeps it (the parts deltas need). */
-export type DeltaQuery = { name: string; loaded: boolean; inflight: boolean; data: unknown; track?: UnreadTrack | null };
+export type DeltaQuery = { name: string; args?: unknown; loaded: boolean; inflight: boolean; data: unknown; track?: UnreadTrack | null };
 
 /**
  * Apply the deltas meant for one cached query (mutates `q.track`). Returns
@@ -145,7 +292,7 @@ export type DeltaQuery = { name: string; loaded: boolean; inflight: boolean; dat
  * always apply.
  */
 export function applyToQuery(q: DeltaQuery, deltas: Delta[]): { data: unknown; refetch: boolean } {
-  const mine = deltas.filter((d) => DELTA_QUERIES[d.kind] === q.name);
+  const mine = deltas.filter((d) => concerns(q, d));
   if (!mine.length) return { data: q.data, refetch: false };
   const waiting = !q.loaded || q.inflight;
   let refetch = !q.loaded && !q.inflight;
@@ -155,12 +302,13 @@ export function applyToQuery(q: DeltaQuery, deltas: Delta[]): { data: unknown; r
       if (d.kind === "message" && waiting) refetch = true;
       else if (applyUnread(track, d) === "refetch") refetch = true;
     }
+    if (mine.every((d) => d.kind === "person")) return { data: q.data, refetch: false };
     return { data: q.loaded ? unreadView(track) : q.data, refetch };
   }
   if (waiting) return { data: q.data, refetch: true };
   let data = q.data;
   for (const d of mine) {
-    const next = d.kind === "activity" ? applyActivity(data, d) : "refetch";
+    const next = applyFact(q, data, d);
     if (next === "refetch") return { data: q.data, refetch: true };
     data = next;
   }

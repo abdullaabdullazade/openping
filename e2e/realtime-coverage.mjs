@@ -1,11 +1,15 @@
 // Does every realtime event name all the queries it changed? Four people keep
 // every list open; after each mutation, whatever answer changed for someone
 // must be covered by an event they got (or the caller's own hint).
+// FACTS=1: as a current client, which applies deltas. What it then shows must
+// equal the new answer, unless it was also told to refetch.
 // Changes demo data: use a fresh database, and a server on it, e.g. in server/
 //   DATABASE_URL=.../coverage BIND_ADDR=127.0.0.1:4250 cargo run
 // Run: DB_NAME=coverage node e2e/realtime-coverage.mjs   (BASE_URL / ORIGIN / PG_CONTAINER to override)
 
 import { execFileSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
+import { applyToQuery, isDelta, trackUnread } from "../src/lib/backend/delta.ts";
 import { covers } from "../src/lib/backend/scope.ts";
 
 const BASE = process.env.BASE_URL ?? "http://127.0.0.1:4250";
@@ -15,6 +19,7 @@ const DB = process.env.DB_NAME;
 if (!DB) throw new Error("DB_NAME required: the test changes the data");
 const WS = { workspaceId: "ws_main" };
 const HOUR = 3600e3;
+const FACTS = process.env.FACTS === "1";
 
 const sql = (q) => execFileSync("docker", ["exec", PG, "psql", "-U", "openping", "-d", DB, "-tAc", q]).toString().trim();
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -30,13 +35,20 @@ const idOf = (x) => x?._id ?? x?.id ?? x;
 // ---- people: an admin, two members and a guest who isn't in #finance
 
 sql("UPDATE members SET role = 'guest' WHERE id = 'm_nigar'; DELETE FROM channel_members WHERE member_id = 'm_nigar' AND channel_id = 'c_2'");
+let guestTold = false; // a guest was sent facts about people they may not see
+let watchContent = null;
 const users = {};
 for (const name of ["demo", "aysel", "rauf", "nigar"]) {
   const r = await post("/auth/signin", { email: `${name}@openping.local`, password: "demo1234" });
   const user = { cookie: r.headers.get("set-cookie").split(";")[0], events: [] };
   const { ticket } = await (await post("/auth/ws-ticket", {}, user.cookie)).json();
-  const ws = new WebSocket(`${BASE.replace("http", "ws")}/api/ws?ticket=${ticket}`, { headers: { origin: ORIGIN } });
-  ws.onmessage = (m) => user.events.push(JSON.parse(m.data));
+  const ws = new WebSocket(`${BASE.replace("http", "ws")}/api/ws?ticket=${ticket}${FACTS ? "&caps=delta,facts" : ""}`, { headers: { origin: ORIGIN } });
+  ws.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    user.events.push(e);
+    watchContent?.(e);
+    if (name === "nigar" && e.delta?.some((d) => d.kind === "person" || d.kind === "joined")) guestTold = true;
+  };
   users[name] = user;
 }
 await sleep(800);
@@ -74,6 +86,20 @@ function visible(name, answer) {
   return answer;
 }
 
+/** What a client that held `answer` shows after these events. */
+function withDeltas(name, args, answer, events) {
+  const data = JSON.parse(answer.slice(4)); // after "200 "
+  const q = { name, args, data, loaded: true, inflight: false, track: name === "unread.get" ? trackUnread(data) : null };
+  for (const e of events) {
+    const r = applyToQuery(q, (e.delta ?? []).filter(isDelta));
+    if (r.refetch) return "refetch";
+    q.data = r.data;
+  }
+  return q.data;
+}
+/** Same content; people online are a set. */
+const sameAnswer = (name, a, b) => (name === "presence.get" ? isDeepStrictEqual([...a].sort(), [...b].sort()) : isDeepStrictEqual(a, b));
+
 async function snapshot() {
   const all = {};
   await Promise.all(
@@ -91,7 +117,7 @@ async function snapshot() {
 // ---- steps
 
 const results = [];
-async function step(name, who, args, { run, wait = 350 } = {}) {
+async function step(name, who, args, { run, wait = 350, mayBeQuiet = false } = {}) {
   const before = await snapshot();
   clearEvents();
   let data = null;
@@ -109,15 +135,20 @@ async function step(name, who, args, { run, wait = 350 } = {}) {
   let changed = 0;
   for (const [person, u] of Object.entries(users)) {
     const heard = u.events.filter((e) => e.type === "invalidate");
-    if (person === who) heard.push(hint);
+    if (person === who) heard.push(FACTS && hint.only ? { ...hint, only: hint.only.filter((q) => !hint.covered?.includes(q)) } : hint);
     for (const [key, answer] of after[person]) {
       if (!before[person].has(key) || before[person].get(key) === answer) continue;
       changed++;
       const [query, queryArgs] = JSON.parse(key);
-      if (!heard.some((e) => covers(query, queryArgs, e.only, e.scope))) missed.push(`${person} wasn't told about ${key}`);
+      const told = heard.some((e) => covers(query, queryArgs, e.only, e.scope));
+      if (!told && FACTS) {
+        const shown = withDeltas(query, queryArgs, before[person].get(key), heard);
+        if (shown === "refetch" || sameAnswer(query, JSON.parse(visible(query, JSON.stringify(shown))), JSON.parse(answer.slice(4)))) continue;
+      }
+      if (!told) missed.push(`${person} wasn't told about ${key}`);
     }
   }
-  if (!changed) missed.push("nothing changed: the step tests nothing");
+  if (!changed && !mayBeQuiet) missed.push("nothing changed: the step tests nothing");
   results.push(!missed.length);
   console.log(`${missed.length ? "FAIL" : "PASS"}  ${results.length}. ${name} (${changed} answers changed)`);
   missed.forEach((m) => console.log(`      ${m}`));
@@ -126,7 +157,7 @@ async function step(name, who, args, { run, wait = 350 } = {}) {
 
 const now = Date.now();
 await step("members.setStatus", "aysel", { ...WS, emoji: "🌴", text: "away", expiresAt: null });
-await step("members.setAway", "aysel", { ...WS, away: true });
+await step("members.setAway", "aysel", { ...WS, away: true }, { wait: 1500 }); // presence goes out once a second
 await step("members.updateProfile", "rauf", { ...WS, title: "Lead" });
 await step("dnd.set", "aysel", { ...WS, until: now + HOUR });
 await step("dnd.setSchedule", "rauf", { ...WS, startMin: 0, endMin: 1439, tzOffset: 0 });
@@ -173,10 +204,28 @@ await step("scheduled.remove", "aysel", { id: idOf(await (await post("/rpc/sched
 
 await post("/rpc/reminders.create", { ...WS, text: "due", remindAt: now + HOUR }, users.aysel.cookie);
 await post("/rpc/scheduled.create", later, users.aysel.cookie);
+const signup = await post("/auth/signup", { name: "Leyla New", email: `leyla-${now}@openping.local`, password: "demo1234" });
+const joiner = signup.headers.get("set-cookie")?.split(";")[0];
+const joinCode = sql("SELECT join_code FROM workspaces WHERE id = 'ws_main'");
+await step("someone new joins", null, null, { wait: 1500, run: () => post("/rpc/workspaces.join", { ...WS, joinCode }, joiner) });
+
 await step("the scheduler sends and reminds", null, null, {
   wait: 16_000,
   run: () => sql("UPDATE reminders SET remind_at = 1 WHERE NOT fired; UPDATE scheduled_messages SET send_at = 1"),
 });
 
+// with an IP allowlist (2FA, terms) being a member isn't enough to read, and
+// only queries check the rest: the socket must not carry the message itself
+await step("admin.setSessionPolicy", "demo", { ...WS, sessionHours: null, ipAllowlist: ["127.0.0.0/8", "::1/128"] }, { mayBeQuiet: true });
+let carried = false;
+watchContent = (e) => (carried ||= e.delta?.some((d) => d.kind === "posted" || d.kind === "person"));
+await step("messages.create", "aysel", { ...WS, channelId: "c_0", body: text("restricted") });
+await step("members.setStatus", "aysel", { ...WS, emoji: "🔒", text: "restricted", expiresAt: null });
+watchContent = null;
+results.push(!carried);
+console.log(`${carried ? "FAIL" : "PASS"}  ${results.length}. a restricted workspace gets no content over the socket`);
+
+results.push(!guestTold);
+console.log(`${guestTold ? "FAIL" : "PASS"}  ${results.length}. guests are never sent facts about people`);
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`);
 process.exit(results.every(Boolean) ? 0 : 1);

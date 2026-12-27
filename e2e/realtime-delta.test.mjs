@@ -3,7 +3,7 @@
 // Run: node --test e2e/realtime-delta.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyActivity, applyToQuery, applyUnread, forgetRead, isDelta, trackUnread, unreadView } from "../src/lib/backend/delta.ts";
+import { applyActivity, applyToQuery, concerns, applyUnread, forgetRead, isDelta, trackUnread, unreadView } from "../src/lib/backend/delta.ts";
 
 const msg = (target, id, at, mention = false) => ({ kind: "message", target, id, at, mention });
 const read = (target, at) => ({ kind: "read", target, at });
@@ -229,4 +229,86 @@ test("applyToQuery: what remote.ts does with one cached query", () => {
   assert.deepEqual(unreadView(u.track), {}); // the read heard during the fetch still applies
   // deltas for other queries: untouched
   assert.deepEqual(applyToQuery({ name: "messages.get", loaded: true, inflight: false, data: 1 }, [msg("c1", "m", 1)]), { data: 1, refetch: false });
+});
+
+// ---- facts
+
+const query = (name, args, data) => ({ name, args, data, loaded: true, inflight: false });
+const row = (id, at) => ({ _id: id, _creationTime: at });
+const posted = (id, at, target = "c1") => ({ kind: "posted", target, id, at, message: row(id, at) });
+const newest = (data, opts = {}) => query("messages.get", { channelId: "c1", paginationOpts: { numItems: 3, cursor: null, ...opts } }, data);
+/** what messages.get answers for these rows (newest first) */
+const answer = (rows, n = 3) => {
+  const page = rows.slice(0, n);
+  return { page, isDone: rows.length <= n, continueCursor: page.length ? `${page.at(-1)._creationTime}_${page.at(-1)._id}` : "" };
+};
+
+test("posted: the newest page ends up as a refetch would answer it", () => {
+  let rows = [];
+  const q = newest(answer(rows));
+  for (let i = 1; i <= 6; i++) {
+    rows = [row(`m${i}`, i), ...rows];
+    const r = applyToQuery(q, [posted(`m${i}`, i)]);
+    assert.equal(r.refetch, false);
+    assert.deepEqual(r.data, answer(rows));
+    q.data = r.data;
+    assert.equal(applyToQuery(q, [posted(`m${i}`, i)]).data, q.data); // heard twice: same object
+  }
+});
+
+test("posted: asks the server when the place in the list isn't certain", () => {
+  const data = answer([row("m5", 5)]);
+  assert.equal(applyToQuery(newest(data), [posted("m4", 4)]).refetch, true); // late
+  assert.equal(applyToQuery({ ...newest(data), inflight: true }, [posted("m6", 6)]).refetch, true);
+  const full = answer([row("c", 3), row("b", 2), row("a", 1)]);
+  assert.equal(applyToQuery(newest(full, { endCursor: "1_a" }), [posted("d", 4)]).refetch, true); // frozen page, full
+});
+
+test("posted: only the newest page of that channel or DM", () => {
+  const args = (a, cursor = null) => ({ name: "messages.get", args: { ...a, paginationOpts: { numItems: 20, cursor } } });
+  assert.ok(concerns(args({ channelId: "c1" }), posted("m", 1)));
+  assert.ok(concerns(args({ conversationId: "d1" }), posted("m", 1, "d1")));
+  assert.ok(!concerns(args({ channelId: "c2" }), posted("m", 1)));
+  assert.ok(!concerns(args({ channelId: "c1" }, "5_x"), posted("m", 1)));
+  assert.ok(!concerns(args({ parentMessageId: "c1" }), posted("m", 1)));
+});
+
+test("presence", () => {
+  const q = query("presence.get", {}, ["a", "b"]);
+  assert.deepEqual(applyToQuery(q, [{ kind: "presence", on: ["c", "a"], off: ["b", "x"] }]).data, ["a", "c"]);
+  assert.equal(applyToQuery(q, [{ kind: "presence", on: ["a"], off: ["x"] }]).data, q.data);
+});
+
+test("person: changed wherever they show, nothing else touched", () => {
+  const user = (id) => ({ _id: id, name: "Old", image: "/x" });
+  const member = (id, userId) => ({ _id: id, userId, statusEmoji: "" });
+  const page = [
+    { _id: "m1", member: member("a", "ua"), user: user("ua") },
+    { _id: "m2", member: member("b", "ub"), user: user("ub") },
+    { _id: "m3", member: member("a", "ua"), user: { _id: "ua", name: "Jenkins" }, appName: "Jenkins" },
+  ];
+  const q = newest({ page, isDone: true, continueCursor: "" });
+  const d = { kind: "person", memberId: "a", userId: "ua", member: { statusEmoji: "🌴", statusExpiresAt: null }, user: { name: "New", image: null } };
+  const out = applyToQuery(q, [d]).data.page;
+  assert.deepEqual(out[0].user, { _id: "ua", name: "New" });
+  assert.deepEqual(out[0].member, { _id: "a", userId: "ua", statusEmoji: "🌴", statusExpiresAt: null });
+  assert.equal(out[1], page[1]);
+  assert.equal(out[2].user.name, "Jenkins"); // an app's message keeps the app's name
+  assert.equal(applyToQuery(q, [{ ...d, memberId: "z", userId: "uz" }]).data, q.data);
+});
+
+test("joined: added once to every list", () => {
+  const joiner = { _id: "n", userId: "un", user: { _id: "un", name: "Leyla" } };
+  const d = { kind: "joined", member: joiner, channels: [["c1", 3]] };
+  const twice = (q) => {
+    const once = applyToQuery(q, [d]).data;
+    assert.deepEqual(applyToQuery({ ...q, data: once }, [d]).data, once);
+    return once;
+  };
+  assert.deepEqual(twice(query("members.get", {}, [{ _id: "a" }])), [{ _id: "a" }, joiner]);
+  assert.deepEqual(twice(query("channels.members", { id: "c1" }, ["a"])), ["a", "n"]);
+  assert.deepEqual(twice(query("channels.members", { id: "c2" }, ["a"])), ["a"]);
+  assert.deepEqual(twice(query("channels.get", {}, [{ _id: "c1", memberCount: 2 }, { _id: "c2", memberCount: 1 }])), [{ _id: "c1", memberCount: 3 }, { _id: "c2", memberCount: 1 }]);
+  const dm = (id, name, lastTime) => ({ memberId: id, user: { name }, lastTime });
+  assert.deepEqual(twice(query("dms.list", {}, [dm("x", "Zaur", 9), dm("a", "Aysel", 0), dm("r", "Rauf", 0)])).map((x) => x.memberId), ["x", "a", "n", "r"]);
 });

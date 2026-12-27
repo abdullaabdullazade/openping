@@ -13,8 +13,7 @@
 //!   they refetch (`only`), plus where it happened (`scope`): clients refetch
 //!   a named query only when its args point at the same channel / DM /
 //!   thread / message, or at no place in particular (see remote.ts).
-//!   Events carry no content, only "refetch", so authorization stays in the
-//!   queries themselves.
+//!   These carry no content, only "refetch".
 //! - deltas: a part may also carry small facts (`Delta`: "a message from
 //!   someone else at T in channel X, mentioning you or not", "you read X up
 //!   to T", "X's last activity is T") that clients apply to their cached
@@ -22,8 +21,16 @@
 //!   message. Only connections that asked for them (`caps=delta` on the
 //!   socket URL) get deltas; the queries a delta replaces stay named in
 //!   `only`, so older nodes and older clients keep refetching as before
-//!   (rolling upgrades need no ordering). Still no content: ids, times and a
+//!   (rolling upgrades need no ordering). No content: ids, times and a
 //!   per-recipient "mentioned" flag, only to users the part reaches anyway.
+//! - facts (`Part::with_facts`, `caps=facts`): the new value itself, as the
+//!   query would answer it: a new top-level message to the channel's members,
+//!   who came online (collected for a second), a changed name / photo /
+//!   status, a new colleague. These DO carry content, so: only to people the
+//!   query would answer the same (never people facts to guests), and not at
+//!   all in a workspace that asks for more than membership (IP allowlist,
+//!   2FA, terms); there everyone refetches. They pass through the bus, so
+//!   Redis needs the same protection as the database.
 //!
 //! Recipient lists come from a per-node cache of workspace / channel members.
 //! Every membership change ends with a workspace-wide `publish` or a change
@@ -44,7 +51,7 @@ use std::{
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket},
+        ws::{Message, Utf8Bytes, WebSocket},
         Query, State, WebSocketUpgrade,
     },
     http::HeaderMap,
@@ -74,7 +81,10 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 const CACHE_MAX: usize = 20_000;
 
 /// Per user: (connection id, applies deltas, sender).
-type Conns = HashMap<String, Vec<(u64, bool, mpsc::UnboundedSender<String>)>>;
+type Conns = HashMap<String, Vec<(u64, bool, mpsc::UnboundedSender<Utf8Bytes>)>>;
+
+/// How long presence changes are collected before they go out together.
+const PRESENCE_BATCH: Duration = Duration::from_secs(1);
 
 /// Deltas are on unless REALTIME_DELTAS=0 (then every connection gets the
 /// plain refetch events, as before deltas existed).
@@ -111,12 +121,14 @@ pub enum To {
     /// everyone who may open a public channel (all non-guest members of its
     /// workspace); nobody when the channel is private
     Readers(String),
+    /// every member of the change's workspace but its guests
+    NonGuests,
     Users(Vec<String>),
 }
 
 /// A fact a client applies to its cached queries (src/lib/backend/delta.ts).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Delta {
     /// unread.get: a top-level message from someone else in a channel / DM
     /// the recipient is in; `mention`: it counts as a mention for them,
@@ -125,11 +137,42 @@ pub enum Delta {
     /// unread.get: the recipient read `target` up to `at`
     Read { target: String, at: i64 },
     /// channels.get: the channel's newest top-level message is at `at`
-    Activity {
-        #[serde(rename = "channelId")]
-        channel_id: String,
-        at: i64,
-    },
+    Activity { channel_id: String, at: i64 },
+    // ---- facts (`Part::with_facts`)
+    /// messages.get: a new top-level message in a channel / DM, exactly as
+    /// messages.get answers it
+    Posted { target: String, id: String, at: i64, message: Obj },
+    /// presence.get: members who came online / went offline
+    Presence { on: Vec<String>, off: Vec<String> },
+    /// any query: fields of a member and / or their user that changed
+    Person { member_id: String, user_id: String, member: Obj, user: Obj },
+    /// members.get and the lists built on it: someone joined the workspace;
+    /// `channels`: (id, member count) of the channels they start in
+    Joined { member: Obj, channels: Vec<(String, i64)> },
+}
+
+/// A JSON object inside a delta. Kept as text: a delta is cloned and compared
+/// once per recipient.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Obj(Arc<str>);
+
+impl Obj {
+    pub fn new(v: &Value) -> Self {
+        Self(v.to_string().into())
+    }
+    pub fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+impl Serialize for Obj {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::from_str::<Value>(&self.0).map_err(serde::ser::Error::custom)?.serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Obj {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(|v| Self::new(&v))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,11 +196,15 @@ pub struct Part {
     pub only: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<PartDelta>,
+    /// the same for the kinds of delta added later: nodes that don't know
+    /// them skip this field and send plain refetches
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<PartDelta>,
 }
 
 impl Part {
     pub fn new(to: To, only: &[&str]) -> Self {
-        Self { to, only: only.iter().map(|s| s.to_string()).collect(), delta: None }
+        Self { to, only: only.iter().map(|s| s.to_string()).collect(), delta: None, facts: None }
     }
 
     /// A part whose `covers` queries delta clients update from `items`
@@ -170,6 +217,18 @@ impl Part {
             }
         }
         p.delta = Some(PartDelta { covers: covers.iter().map(|s| s.to_string()).collect(), items, skip });
+        p
+    }
+
+    /// Carries what a query would answer, not just ids and times.
+    fn has_content(&self) -> bool {
+        self.facts.as_ref().is_some_and(|f| f.items.iter().any(|d| !matches!(d, Delta::Presence { .. })))
+    }
+
+    /// `with_delta` for `Posted`, `Presence`, `Person` and `Joined`.
+    pub fn with_facts(to: To, covers: &[&str], item: Delta) -> Self {
+        let mut p = Self::with_delta(to, &[], covers, vec![item], vec![]);
+        p.facts = p.delta.take();
         p
     }
 }
@@ -262,27 +321,26 @@ struct UserEvent {
 /// Per user: the union of what every part that reaches them names, grouped
 /// so that users who get the same event share one serialization.
 fn merge_parts(resolved: Vec<(&Part, Arc<Vec<String>>)>, local: &HashSet<String>) -> HashMap<UserEvent, Vec<String>> {
-    let mut per_user: HashMap<&str, (UserEvent, BTreeSet<Delta>)> = HashMap::new();
+    let mut per_user: HashMap<&str, (UserEvent, BTreeSet<Delta>, HashSet<&str>)> = HashMap::new();
     for (part, users) in &resolved {
         for u in users.iter() {
             if !local.contains(u) {
                 continue;
             }
-            let (ev, items) = per_user.entry(u.as_str()).or_default();
+            let (ev, items, covered) = per_user.entry(u.as_str()).or_default();
             ev.legacy.extend(part.only.iter().cloned());
-            match &part.delta {
-                None => ev.plain.extend(part.only.iter().cloned()),
-                Some(d) => {
-                    ev.plain.extend(part.only.iter().filter(|q| !d.covers.contains(q)).cloned());
-                    if !d.skip.contains(u) {
-                        items.extend(d.items.iter().cloned());
-                    }
+            for d in [&part.delta, &part.facts].into_iter().flatten() {
+                covered.extend(d.covers.iter().map(String::as_str));
+                if !d.skip.contains(u) {
+                    items.extend(d.items.iter().cloned());
                 }
             }
         }
     }
     let mut groups: HashMap<UserEvent, Vec<String>> = HashMap::new();
-    for (u, (mut ev, items)) in per_user {
+    for (u, (mut ev, items, covered)) in per_user {
+        // covered by one part = covered: the parts describe one change
+        ev.plain = ev.legacy.iter().filter(|q| !covered.contains(q.as_str())).cloned().collect();
         ev.delta = normalize(items);
         groups.entry(ev).or_default().push(u.to_string());
     }
@@ -310,6 +368,9 @@ fn normalize(items: BTreeSet<Delta>) -> Vec<Delta> {
 struct WsMembers {
     all: Arc<Vec<String>>,
     non_guests: Arc<Vec<String>>,
+    /// Being a member isn't enough to read (IP allowlist, 2FA, terms): each
+    /// query checks that, a socket doesn't, so it carries no content here.
+    restricted: bool,
 }
 
 struct ChanInfo {
@@ -359,6 +420,8 @@ pub struct Hub {
     next: Arc<AtomicU64>,
     cache: Arc<Mutex<Cache>>,
     bus: Arc<Bus>,
+    /// users whose presence changed since the last batch
+    presence: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Hub {
@@ -382,7 +445,7 @@ impl Hub {
     }
 
     fn with_bus(bus: Bus) -> Self {
-        Self { conns: Default::default(), next: Arc::new(AtomicU64::new(1)), cache: Default::default(), bus: Arc::new(bus) }
+        Self { conns: Default::default(), next: Arc::new(AtomicU64::new(1)), cache: Default::default(), bus: Arc::new(bus), presence: Default::default() }
     }
 
     /// (people online, open sockets) for /api/metrics
@@ -391,13 +454,13 @@ impl Hub {
         (c.len(), c.values().map(|v| v.len()).sum())
     }
 
-    async fn register(&self, user: &str, deltas: bool) -> (u64, mpsc::UnboundedReceiver<String>) {
+    async fn register(&self, user: &str, deltas: bool) -> (u64, mpsc::UnboundedReceiver<Utf8Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         // first thing the client hears: what this node sends. Nodes from
         // before deltas send no hello, so the client keeps refetching.
-        let caps: &[&str] = if deltas { &["delta"] } else { &[] };
-        let _ = tx.send(json!({ "type": "hello", "caps": caps }).to_string());
+        let caps: &[&str] = if deltas { &["delta", "facts"] } else { &[] };
+        let _ = tx.send(json!({ "type": "hello", "caps": caps }).to_string().into());
         self.conns.write().await.entry(user.to_string()).or_default().push((id, deltas, tx));
         (id, rx)
     }
@@ -413,11 +476,12 @@ impl Hub {
     }
 
     async fn send_local(&self, users: &[String], msg: &str) {
+        let msg = Utf8Bytes::from(msg); // shared by every connection
         let c = self.conns.read().await;
         for u in users {
             if let Some(v) = c.get(u) {
                 for (_, _, tx) in v {
-                    let _ = tx.send(msg.to_string());
+                    let _ = tx.send(msg.clone());
                 }
             }
         }
@@ -426,12 +490,13 @@ impl Hub {
     /// `delta_msg` to connections that apply deltas, `legacy` to the others
     /// (`None`: nothing for that kind of connection).
     async fn send_local_split(&self, users: &[String], legacy: Option<&str>, delta_msg: Option<&str>) {
+        let (legacy, delta_msg) = (legacy.map(Utf8Bytes::from), delta_msg.map(Utf8Bytes::from));
         let c = self.conns.read().await;
         for u in users {
             if let Some(v) = c.get(u) {
                 for (_, deltas, tx) in v {
-                    if let Some(m) = if *deltas { delta_msg } else { legacy } {
-                        let _ = tx.send(m.to_string());
+                    if let Some(m) = if *deltas { &delta_msg } else { &legacy } {
+                        let _ = tx.send(m.clone());
                     }
                 }
             }
@@ -592,7 +657,7 @@ impl Hub {
     async fn send_all_local(&self, msg: &str) {
         let c = self.conns.read().await;
         for (_, _, tx) in c.values().flatten() {
-            let _ = tx.send(msg.to_string());
+            let _ = tx.send(msg.into());
         }
     }
 
@@ -711,8 +776,13 @@ impl Hub {
 
     async fn deliver_change(&self, db: &PgPool, change: &Change) -> anyhow::Result<()> {
         let local: HashSet<String> = self.conns.read().await.keys().cloned().collect();
-        let mut resolved = Vec::with_capacity(change.parts.len());
-        for p in &change.parts {
+        let mut parts = change.parts.clone();
+        if parts.iter().any(Part::has_content) && self.ws_members(db, &change.ws).await?.restricted {
+            // everyone refetches these queries instead (they stay in `only`)
+            parts.iter_mut().filter(|p| p.has_content()).for_each(|p| p.facts = None);
+        }
+        let mut resolved = Vec::with_capacity(parts.len());
+        for p in &parts {
             resolved.push((p, self.recipients(db, &change.ws, &p.to).await?));
         }
         let scope = change.scope.as_ref();
@@ -735,6 +805,7 @@ impl Hub {
         Ok(match to {
             To::Users(u) => Arc::new(u.clone()),
             To::Workspace => self.ws_members(db, ws).await?.all.clone(),
+            To::NonGuests => self.ws_members(db, ws).await?.non_guests.clone(),
             To::Channel(ch) => match self.channel_info(db, ch).await? {
                 Some(i) if i.ws == ws => i.users.clone(),
                 _ => Arc::default(),
@@ -759,8 +830,15 @@ impl Hub {
             .bind(ws)
             .fetch_all(db)
             .await?;
+        let restricted: Option<bool> = sqlx::query_scalar(
+            "SELECT require_mfa OR terms_version <> 0 OR cardinality(ip_allowlist) > 0 FROM workspaces WHERE id = $1",
+        )
+        .bind(ws)
+        .fetch_optional(db)
+        .await?;
+        let restricted = restricted.unwrap_or(true);
         let non_guests = rows.iter().filter(|(_, r)| r != "guest").map(|(u, _)| u.clone()).collect();
-        let v = Arc::new(WsMembers { all: Arc::new(rows.into_iter().map(|(u, _)| u).collect()), non_guests: Arc::new(non_guests) });
+        let v = Arc::new(WsMembers { all: Arc::new(rows.into_iter().map(|(u, _)| u).collect()), non_guests: Arc::new(non_guests), restricted });
         let mut c = self.cache.lock().expect("cache lock");
         if c.gen == gen {
             if c.ws.len() >= CACHE_MAX {
@@ -873,7 +951,8 @@ fn strings(v: &Value) -> Vec<String> {
 #[derive(Deserialize)]
 pub struct WsQuery {
     ticket: String,
-    /// comma-separated client capabilities ("delta": applies `Delta`s)
+    /// comma-separated client capabilities ("facts": applies every `Delta`;
+    /// clients that only say "delta" know the first three and refetch)
     #[serde(default)]
     caps: Option<String>,
 }
@@ -892,7 +971,7 @@ pub async fn ws_handler(
     let Some((uid, session_iat)) = auth::verify_ws(&st, &q.ticket) else {
         return Err(ApiError::Unauthorized);
     };
-    let deltas = deltas_enabled() && q.caps.as_deref().is_some_and(|c| c.split(',').any(|x| x.trim() == "delta"));
+    let deltas = deltas_enabled() && q.caps.as_deref().is_some_and(|c| c.split(',').any(|x| x.trim() == "facts"));
     Ok(ws.on_upgrade(move |socket| run(st, uid, session_iat, deltas, socket)))
 }
 
@@ -908,17 +987,49 @@ async fn online(db: &PgPool, uid: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Tell everyone who shares a workspace with `uid` to refresh presence.
-async fn presence_changed(st: &AppState, uid: &str) {
-    let wss: Vec<String> = sqlx::query_scalar("SELECT workspace_id FROM members WHERE user_id = $1")
-        .bind(uid)
-        .fetch_all(&st.db)
-        .await
-        .unwrap_or_default();
-    for ws in wss {
-        let change = Change { ws, parts: vec![Part::new(To::Workspace, &["presence.get"])], quiet_on_old_nodes: true, ..Default::default() };
+/// `uid` came online, went offline or set themselves away. Everyone who shares
+/// a workspace with them hears it with the next batch: when a whole office
+/// signs in, that is one small event a second instead of one per person.
+pub fn presence_changed(st: &AppState, uid: &str) {
+    let first = {
+        let mut waiting = st.hub.presence.lock().expect("presence lock");
+        waiting.insert(uid.to_string());
+        waiting.len() == 1
+    };
+    if !first {
+        return; // a batch is already on its way
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PRESENCE_BATCH).await;
+        let users: Vec<String> = st.hub.presence.lock().expect("presence lock").drain().collect();
+        if let Err(e) = publish_presence(&st, &users).await {
+            tracing::error!("publishing presence failed: {e}");
+        }
+    });
+}
+
+async fn publish_presence(st: &AppState, users: &[String]) -> Result<(), sqlx::Error> {
+    // the same rule as presence.get
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT m.workspace_id, m.id, NOT m.away AND EXISTS (SELECT 1 FROM presence p WHERE p.user_id = m.user_id AND p.last_seen > $2)
+           FROM members m WHERE m.user_id = ANY($1)",
+    )
+    .bind(users)
+    .bind(now_ms() - ONLINE_WINDOW_MS)
+    .fetch_all(&st.db)
+    .await?;
+    let mut by_ws: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for (ws, member, online) in rows {
+        let (on, off) = by_ws.entry(ws).or_default();
+        if online { on } else { off }.push(member);
+    }
+    for (ws, (on, off)) in by_ws {
+        let part = Part::with_facts(To::Workspace, &["presence.get"], Delta::Presence { on, off });
+        let change = Change { ws, parts: vec![part], quiet_on_old_nodes: true, ..Default::default() };
         st.hub.publish_change(&st.db, &change).await;
     }
+    Ok(())
 }
 
 /// Insert or refresh this socket's presence row (upsert: housekeeping may
@@ -938,7 +1049,7 @@ async fn run(st: AppState, uid: String, session_iat: i64, deltas: bool, socket: 
     let was_online = online(&st.db, &uid).await;
     touch_presence(&st.db, &conn, &uid).await;
     if !was_online {
-        presence_changed(&st, &uid).await;
+        presence_changed(&st, &uid);
     }
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -946,7 +1057,7 @@ async fn run(st: AppState, uid: String, session_iat: i64, deltas: bool, socket: 
     loop {
         tokio::select! {
             Some(msg) = rx.recv() => {
-                if sink.send(Message::Text(msg.into())).await.is_err() { break; }
+                if sink.send(Message::Text(msg)).await.is_err() { break; }
             }
             _ = ping.tick() => {
                 // the socket ends with its session (signed out elsewhere,
@@ -976,7 +1087,7 @@ async fn run(st: AppState, uid: String, session_iat: i64, deltas: bool, socket: 
     st.hub.unregister(&uid, id).await;
     let _ = sqlx::query("DELETE FROM presence WHERE conn_id = $1").bind(&conn).execute(&st.db).await;
     if !online(&st.db, &uid).await {
-        presence_changed(&st, &uid).await;
+        presence_changed(&st, &uid);
     }
     // Like Slack: closing the app drops you from your huddle. Wait a bit so a
     // reload / reconnect doesn't kick you out.
@@ -1244,6 +1355,28 @@ mod tests {
     }
 
     #[test]
+    fn facts_reach_new_clients_and_old_nodes_ignore_them() {
+        let message = Obj::new(&json!({ "_id": "m1", "body": "hi" }));
+        let posted = Delta::Posted { target: "c".into(), id: "m1".into(), at: 5, message };
+        assert_eq!(json!(posted), json!({ "kind": "posted", "target": "c", "id": "m1", "at": 5, "message": { "_id": "m1", "body": "hi" } }));
+        let person = Delta::Person { member_id: "a".into(), user_id: "u".into(), member: Obj::new(&json!({ "away": true })), user: Obj::new(&json!({})) };
+        assert_eq!(json!(person), json!({ "kind": "person", "memberId": "a", "userId": "u", "member": { "away": true }, "user": {} }));
+        // ann is a member (gets the message), bob only reads the public channel
+        let members = Part::with_facts(To::Channel("c".into()), &["messages.get"], posted.clone());
+        let readers = Part::new(To::Readers("c".into()), &["messages.get", "activity.get"]);
+        let local: HashSet<String> = ["ann", "bob"].iter().map(|s| s.to_string()).collect();
+        let groups = merge_parts(vec![(&members, Arc::new(vec!["ann".into()])), (&readers, Arc::new(vec!["ann".into(), "bob".into()]))], &local);
+        let find = |u: &str| groups.iter().find(|(_, us)| us.iter().any(|x| x == u)).map(|(e, _)| e.clone()).unwrap();
+        assert_eq!((find("ann").plain, find("ann").delta), (set(&["activity.get"]), vec![posted]));
+        assert_eq!((find("bob").plain, find("bob").delta), (set(&["activity.get", "messages.get"]), vec![]));
+        // a node that doesn't know facts sees a plain refetch
+        let v = json!(members);
+        assert_eq!(v["only"], json!(["messages.get"]));
+        assert!(v.get("delta").is_none() && v["facts"].is_object());
+        assert_eq!(serde_json::from_value::<Part>(v).unwrap(), members);
+    }
+
+    #[test]
     fn client_message_shape() {
         let d = [msg("m1", true)];
         let v: Value = serde_json::from_str(&invalidate_delta_msg("w", None, Some(&set(&[])), &d)).unwrap();
@@ -1260,7 +1393,7 @@ mod tests {
         let hub = Hub::with_bus(Bus::Postgres);
         let put = |ws: &str, ch: &str| {
             let mut c = hub.cache.lock().unwrap();
-            c.ws.insert(ws.into(), (Instant::now(), Arc::new(WsMembers { all: Arc::default(), non_guests: Arc::default() })));
+            c.ws.insert(ws.into(), (Instant::now(), Arc::new(WsMembers { all: Arc::default(), non_guests: Arc::default(), restricted: false })));
             c.ch.insert(ch.into(), (Instant::now(), Arc::new(ChanInfo { ws: ws.into(), private: false, users: Arc::default() })));
         };
         put("w1", "c1");

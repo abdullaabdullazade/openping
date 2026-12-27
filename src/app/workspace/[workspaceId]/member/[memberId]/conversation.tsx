@@ -32,7 +32,7 @@ export const Conversations = ({ id: conversationId }: ConversationProps) => {
   const pinCount = usePinCount({ conversationId });
   const { data: member, isLoading: loadingMember } = useGetMember({ id: memberId });
   const { results: messages, status, loadMore } = useGetMessages({ conversationId });
-  const newSince = useMarkRead(workspaceId, { conversationId }, messages[0]?._id);
+  const newSince = useMarkRead(workspaceId, { conversationId }, messages[0]);
 
   if (loadingMember || status === "LoadingFirstPage") return <MessagesSkeleton />;
 

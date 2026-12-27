@@ -266,6 +266,10 @@ balancer; there is nothing to switch on. Example with two nodes and nginx:
   passes on whatever `X-Forwarded-For` a browser sends, so a made-up address
   would reach the audit log, IP allowlists and the sign-in limit. Put a proxy
   in front that overwrites the header, as `infra/nginx-ha.conf` does.
+- New messages, names and statuses travel over the realtime bus (Postgres
+  NOTIFY or `REALTIME_REDIS_URL`), so protect Redis like the database: private
+  network, password, TLS. Workspaces with an IP allowlist, required 2FA or
+  terms never get message content over the WebSocket; their clients fetch it.
 - Wrong passwords are limited per node: 10 in 15 minutes for one account from
   one address, 100 for one account, 300 for one address.
 - Postgres is the one shared component: make it highly available itself

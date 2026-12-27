@@ -64,10 +64,11 @@ outer: for (const rate of rates) {
 if (!keep) load(["cleanup", "--api", api]);
 
 const ms = (v) => (v == null || Number.isNaN(v) ? "–" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
+const drift = (r) => r.drift.unreadGet + r.drift.channelsGet + (r.drift.messagesGet ?? 0);
 const verdict = (r) => {
   if (!r) return "❌ failed";
   if (r.errors > 0) return `⚠️ ${r.errors} errors`;
-  if (r.drift && r.drift.unreadGet + r.drift.channelsGet > 0) return "⚠️ unread drift";
+  if (r.drift && drift(r) > 0) return "⚠️ unread drift";
   if (r.deliveryLatency.p95 <= 1000) return "✅ good";
   if (r.deliveryLatency.p95 <= 3000) return "🟡 slow";
   return "🔴 saturated";
@@ -81,7 +82,7 @@ const lines = [
   "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
   ...rows.map(({ n, rate, res: r }) =>
     r
-      ? `| ${n} | ${rate} | ${verdict(r)} | ${ms(r.deliveryLatency.p50)} / ${ms(r.deliveryLatency.p95)} | ${ms(r.createLatency.p95)} | ${r.rpcPerSec} | ${r.rpcPerMessage} | ${r.serverCpuCores} | ${r.serverMemPeakMB} MB | ${r.pgCpuCores} | ${r.pgXactPerSec} | ${r.errors} | ${r.drift ? r.drift.unreadGet + r.drift.channelsGet : "–"} |`
+      ? `| ${n} | ${rate} | ${verdict(r)} | ${ms(r.deliveryLatency.p50)} / ${ms(r.deliveryLatency.p95)} | ${ms(r.createLatency.p95)} | ${r.rpcPerSec} | ${r.rpcPerMessage} | ${r.serverCpuCores} | ${r.serverMemPeakMB} MB | ${r.pgCpuCores} | ${r.pgXactPerSec} | ${r.errors} | ${r.drift ? drift(r) : "–"} |`
       : `| ${n} | ${rate} | ❌ failed | – | – | – | – | – | – | – | – | – | – |`
   ),
   "",

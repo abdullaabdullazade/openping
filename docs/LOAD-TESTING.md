@@ -87,6 +87,38 @@ column hits its limit first:
 - Neither → network or the load-test machine itself; run the tool from a
   separate machine.
 
+## Reference: 1000 people on 6 CPUs
+
+December 2026. API server and Postgres 17 pinned to the same 6 logical CPUs of
+an i7-13700H (Postgres capped at 4 GB), 300,000 messages, 1000 connected
+people, 25 s per run, tool on the other CPUs. Next.js and nginx not included;
+rented vCPUs may be slower.
+
+| Msg/s, whole org | Delivery p50 / p95 before | after | RPC/s after |
+|---|---|---|---|
+| 1 | 370 / 666 ms | 32 / 44 ms | 31 |
+| 5 | 518 / 1172 ms | 34 / 56 ms | 89 |
+| 15 | 6757 / 9865 ms | 51-58 / 106-175 ms | 124-156 |
+| 40 | not measured | 82 / 184 ms | 176 |
+
+"After" = new messages, presence, names and new members pushed over the
+WebSocket instead of refetched, and open channels marked read every 5-10 s.
+No errors or drift. Connecting all 1000 took 24-34 s (before: 112-122 s).
+Server memory stayed under 750 MB. The 5 and 40 msg/s runs predate the last
+server change (no content over the socket in restricted workspaces). Such
+workspaces (IP allowlist, required 2FA, terms) still refetch messages.
+
+LiveKit on the same 6 CPUs, 5 people per call:
+
+| Calls | CPU cores | RAM | Outgoing |
+|---|---|---|---|
+| 20 audio | 1.2 | 400 MB | 20 Mbit/s |
+| 3 video (720p) | 0.6 | 680 MB | 54 Mbit/s |
+| 10 video (720p) | 1.7 | 480 MB | 266 Mbit/s |
+
+With 20 audio and 5 video calls running beside 15 msg/s, delivery was 60 / 632 ms
+and calls lost under 0.05 % of packets. Network is the first limit for video.
+
 ## Reference: developer laptop
 
 Postgres in Docker on WSL2, one API node — far below a real server (about 290

@@ -163,6 +163,9 @@ pub async fn join_default(st: &AppState, workspace: Option<&str>, uid: &str) -> 
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    st.hub.publish(&st.db, ws, &[], None).await;
+    match crate::rpc::member_joined(&st.db, ws, &member).await {
+        Ok(Some(change)) => st.hub.publish_change(&st.db, &change).await,
+        _ => st.hub.publish(&st.db, ws, &[], None).await,
+    }
     Ok(())
 }

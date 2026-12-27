@@ -2,12 +2,13 @@
 
 // Slack-style live bits: unread counts, read markers, presence, typing.
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { api } from "@/lib/backend/api";
+import { beforeSignOut } from "@/lib/backend/auth";
 import { BACKEND_MODE } from "@/lib/backend/mode";
 import { useQuery } from "@/lib/backend/react";
-import { deltaActive, forgetUnreadRead, invalidateAll, rpc, sendSocket, setTypingHandler, type TypingEvent } from "@/lib/backend/remote";
+import { deltaActive, forgetUnreadRead, invalidateAll, readHere, rpc, sendSocket, setTypingHandler, type TypingEvent } from "@/lib/backend/remote";
 import type { Id } from "@/lib/backend/types";
 
 type WS = { workspaceId: Id<"workspaces"> };
@@ -34,8 +35,31 @@ const subscribeOverride = (l: () => void) => {
   return () => overrideListeners.delete(l);
 };
 
+// While a channel stays open, new messages in it are read as they appear. The
+// server hears that a few seconds later, once for all of them: with a busy
+// channel open on hundreds of screens, telling it about each message was half
+// of all requests.
+const READ_DELAY_MS = 5_000;
+let readLater: { key: string; timer: ReturnType<typeof setTimeout>; send: () => Promise<void> } | null = null;
+const cancelRead = () => {
+  if (readLater) clearTimeout(readLater.timer);
+  readLater = null;
+};
+/** Tell the server now (leaving the channel or the window, signing out). */
+const flushRead = () => {
+  const send = readLater?.send;
+  cancelRead();
+  return send?.();
+};
+if (typeof window !== "undefined") {
+  window.addEventListener("blur", flushRead);
+  window.addEventListener("pagehide", flushRead);
+  beforeSignOut.add(flushRead);
+}
+
 /** Mark a message (and everything after it) unread. */
 export async function markUnread(message: { _id: string; _creationTime: number; channelId?: string; conversationId?: string }) {
+  cancelRead(); // a late "read" would undo it
   const target = (await rpc("unread.markUnread", { messageId: message._id })) as string;
   setOverride({ key: target, at: message._creationTime - 1 });
   forgetUnreadRead(target);
@@ -47,17 +71,21 @@ export async function markUnread(message: { _id: string; _creationTime: number; 
  * Returns the time it had been read up to when you opened it, for the
  * "New messages" divider (null until known).
  */
-export function useMarkRead(workspaceId: string, target: Target, latestMessageId?: string): number | null {
+export function useMarkRead(workspaceId: string, target: Target, latest?: { _id: string; _creationTime: number }): number | null {
   const { channelId, conversationId } = target;
   const key = channelId ?? conversationId ?? "";
   const [since, setSince] = useState<{ key: string; at: number } | null>(null);
   const ov = useSyncExternalStore(subscribeOverride, () => override, () => null);
   const held = ov?.key === key;
+  const latestId = latest?._id;
+  const latestAt = latest?._creationTime;
+  /** the channel the server has been told about since it was opened */
+  const marked = useRef<string | null>(null);
 
   useEffect(() => {
     if (BACKEND_MODE !== "server" || !key || held) return;
-    const mark = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+    const looking = () => document.visibilityState === "visible" && document.hasFocus();
+    const send = () =>
       rpc("unread.markRead", { workspaceId, channelId, conversationId })
         .then((prev) => {
           setSince((s) => (s?.key === key ? s : { key, at: Number(prev) }));
@@ -65,11 +93,33 @@ export function useMarkRead(workspaceId: string, target: Target, latestMessageId
           if (!deltaActive()) invalidateAll(["unread.get"]);
         })
         .catch(() => {});
+    const mark = () => {
+      if (!looking()) return;
+      cancelRead();
+      marked.current = key;
+      send();
     };
-    mark();
+    if (marked.current !== key || !deltaActive()) mark();
+    else if (looking()) {
+      if (latestAt !== undefined) readHere(workspaceId, key, latestAt);
+      // spread out: everyone looking at the channel got the message at once
+      if (readLater?.key !== key) {
+        flushRead();
+        readLater = { key, send, timer: setTimeout(flushRead, READ_DELAY_MS * (1 + Math.random())) };
+      }
+    }
     window.addEventListener("focus", mark);
     return () => window.removeEventListener("focus", mark);
-  }, [workspaceId, channelId, conversationId, latestMessageId, key, held]);
+  }, [workspaceId, channelId, conversationId, latestId, latestAt, key, held]);
+
+  // leaving the channel: what was read there is read
+  useEffect(
+    () => () => {
+      if (readLater?.key === key) flushRead();
+      marked.current = null;
+    },
+    [key]
+  );
 
   // leaving the channel ends "mark unread" mode
   useEffect(() => () => {

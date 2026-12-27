@@ -9,7 +9,7 @@
 
 import { WS_URL } from "./mode";
 import { covers, type Scope } from "./scope";
-import { DELTA_QUERIES, applyToQuery, forgetRead, isDelta, trackUnread, unreadView, type UnreadTrack } from "./delta";
+import { concerns, applyToQuery, forgetRead, isDelta, trackUnread, unreadView, type UnreadTrack } from "./delta";
 
 export type { Scope };
 
@@ -52,6 +52,7 @@ async function call(url: string, body: unknown, headers?: Record<string, string>
       headers: { "Content-Type": "application/json", ...headers },
       credentials: "same-origin",
       body: JSON.stringify(body ?? {}),
+      keepalive: url.endsWith("/unread.markRead"), // sent while the page closes
     });
     // the web proxy answers 500/502/503/504 while the API server is down
     setOnline(res.status < 500);
@@ -352,8 +353,8 @@ export function clearCache() {
 let deltaCaps = false;
 
 /**
- * Deltas keep unread.get / channels.get current: the socket is open to a
- * node that sends them. Otherwise callers refetch as before.
+ * Deltas keep the cache current (delta.ts): the socket is open to a node
+ * that sends them. Otherwise callers refetch as before.
  */
 export const deltaActive = () => deltaCaps && socket?.readyState === WebSocket.OPEN;
 
@@ -362,9 +363,11 @@ function applyDeltas(ws: unknown, list: unknown[]) {
   const deltas = list.filter(isDelta);
   if (deltas.length < list.length) console.warn("[backend] unknown realtime delta ignored");
   for (const [key, e] of cache) {
-    const mine = deltas.filter((d) => DELTA_QUERIES[d.kind] === e.name);
+    const mine = deltas.filter((d) => concerns(e, d));
     if (!mine.length) continue;
-    if (typeof ws === "string" && (e.args as { workspaceId?: unknown } | null)?.workspaceId !== ws) continue;
+    // (a query without a workspace names its channel, DM or person instead)
+    const of = (e.args as { workspaceId?: unknown } | null)?.workspaceId;
+    if (typeof ws === "string" && typeof of === "string" && of !== ws) continue;
     if (e.listeners.size === 0) {
       cache.delete(key); // nobody shows it: load fresh when someone does
       continue;
@@ -381,17 +384,24 @@ function applyDeltas(ws: unknown, list: unknown[]) {
   if (touched.size) flushTimer ??= setTimeout(flushPending, INVALIDATE_DEBOUNCE_MS);
 }
 
+/** I read this channel / DM up to `at`: clear its badge before the server confirms. */
+export function readHere(workspaceId: string, target: string, at: number) {
+  if (deltaActive()) applyDeltas(workspaceId, [{ kind: "read", target, at }]);
+}
+
 /** "Mark unread": the read time went back, earlier reads no longer hold. */
 export function forgetUnreadRead(target: string) {
   for (const e of cache.values()) if (e.track) forgetRead(e.track, target);
 }
+
+const KEPT_BY_DELTAS = ["unread.get", "channels.get", "messages.get", "presence.get"];
 
 /** Refetch delta-kept queries whose last answer is older than `maxAgeMs` (self-healing). */
 function reconcile(maxAgeMs: number) {
   if (!deltaActive()) return;
   const now = Date.now();
   for (const [key, e] of cache) {
-    if ((e.name === "unread.get" || e.name === "channels.get") && e.listeners.size > 0 && now - (e.fetchedAt ?? 0) > maxAgeMs) void load(key);
+    if (KEPT_BY_DELTAS.includes(e.name) && e.listeners.size > 0 && now - (e.fetchedAt ?? 0) > maxAgeMs) void load(key);
   }
 }
 /** every few minutes, and when the window comes back after a minute */
@@ -413,8 +423,8 @@ export function ensureSocket() {
   void (async () => {
     try {
       const { ticket } = await rpcAuth<{ ticket: string }>("ws-ticket");
-      // caps=delta: this client applies deltas (old nodes ignore it)
-      const ws = new WebSocket(`${WS_URL}?ticket=${encodeURIComponent(ticket)}&caps=delta`);
+      // what this client applies: "delta" is all that older nodes know
+      const ws = new WebSocket(`${WS_URL}?ticket=${encodeURIComponent(ticket)}&caps=delta,facts`);
       socket = ws;
       deltaCaps = false;
       ws.onopen = () => {
@@ -435,7 +445,7 @@ export function ensureSocket() {
               } catch (err) {
                 // never leave them stale: refetch what the deltas were for
                 console.warn("[backend] realtime delta failed:", err);
-                invalidateSoon(["unread.get", "channels.get"]);
+                invalidateSoon();
               }
             }
           } else if (msg.type === "hello") deltaCaps = Array.isArray(msg.caps) && msg.caps.includes("delta");

@@ -15,9 +15,9 @@
 // --rate msgs/s (whole run), --duration s, --warmup s, --workers N, --client
 // (legacy = old remote.ts: every event refetches everything, no debounce;
 //  scoped = remote.ts before deltas: scope/only matching + 50 ms coalescing;
-//  delta = current remote.ts: scoped + applies the server's unread.get /
-//  channels.get deltas (src/lib/backend/delta.ts) instead of refetching, and
-//  at the end checks every client's kept unread.get / channels.get against a
+//  delta = current remote.ts: scoped + applies the server's deltas
+//  (src/lib/backend/delta.ts) instead of refetching, sends the tags of the
+//  answers it holds and marks an open channel read every 5-10 s; at the end checks every client's kept unread.get / channels.get against a
 //  fresh answer: "drift" in the output must be 0),
 // --dm 0.1 (share of messages / viewers in a DM), --mentions 0 (share of
 // messages with @here or @load = every load user's first name), --json out.json.
@@ -35,11 +35,11 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import http from "node:http";
 import os from "node:os";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 // the app's own matching rule (plain TypeScript, loaded with node's type stripping)
 import { covers } from "../../src/lib/backend/scope.ts";
-import { applyToQuery, forgetRead, isDelta, trackUnread, unreadView } from "../../src/lib/backend/delta.ts";
+import { applyToQuery, concerns, forgetRead, isDelta, trackUnread, unreadView } from "../../src/lib/backend/delta.ts";
 
 const WS_ID = "ws_load";
 const ORIGIN = process.env.ORIGIN ?? "http://localhost:4100";
@@ -163,15 +163,15 @@ async function workerMain() {
   const inWindow = () => Date.now() >= windowStart && Date.now() < windowEnd;
   const stats = { reqs: {}, errors: 0, attempted: 0, sent: 0, createLat: hNew(), deliveryLat: hNew(), rpcLat: hNew(), events: 0, wsBytes: 0, drift: null };
   const delta = o.client === "delta";
-  const KEPT = new Set(["unread.get", "channels.get"]);
+  const KEPT = new Set(["unread.get", "channels.get", "messages.get", "presence.get"]);
 
-  function request(api, ai, path, body, cookie) {
+  function request(api, ai, path, body, cookie, etag) {
     return new Promise((resolve, reject) => {
       const u = new URL(api + path);
       const data = JSON.stringify(body ?? {});
       const req = http.request(
         { host: u.hostname, port: u.port, path: u.pathname, method: "POST", agent: agents[ai],
-          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), origin: ORIGIN, ...(cookie ? { cookie } : {}) } },
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), origin: ORIGIN, ...(cookie ? { cookie } : {}), ...(etag === undefined ? {} : { "x-openping-etag": etag }) } },
         (res) => {
           const chunks = [];
           res.on("data", (c) => chunks.push(c));
@@ -198,11 +198,11 @@ async function workerMain() {
       this.deltaCaps = false;
       this.pendingTimer = null;
     }
-    async rpc(name, args) {
+    async rpc(name, args, etag) {
       const t = Date.now();
       let res;
       try {
-        res = await request(this.api, this.ai, `/api/rpc/${name}`, args, this.cookie);
+        res = await request(this.api, this.ai, `/api/rpc/${name}`, args, this.cookie, etag);
       } catch {
         if (inWindow()) stats.errors++;
         return null;
@@ -219,27 +219,26 @@ async function workerMain() {
       if (e.inflight) return void (e.dirty = true);
       e.inflight = true;
       e.dirty = false;
-      const res = await this.rpc(e.name, e.args);
+      const res = await this.rpc(e.name, e.args, delta ? (e.etag ?? "") : undefined);
       e.inflight = false;
-      if (res && res.status < 400 && e.name === "messages.get") this.sawMessages(e, res.text);
+      if (res?.status === 204 && e.etag === undefined) e.dirty = true; // a delta came in meanwhile
+      if (res?.status === 200) {
+        e.etag = res.headers["x-openping-etag"];
+        if (e.name === "messages.get") this.sawMessages(e, JSON.parse(res.text).page);
+      }
       // delta clients keep these two (remote.ts load())
-      if (delta && res && res.status < 400 && KEPT.has(e.name)) {
+      if (delta && res?.status === 200 && KEPT.has(e.name)) {
         const fresh = JSON.parse(res.text);
         if (e.name === "unread.get") {
           e.track = trackUnread(fresh, e.track);
           e.data = unreadView(e.track);
+          e.etag = undefined;
         } else e.data = fresh;
         e.loaded = true;
       }
       if (e.dirty) void this.load(key);
     }
-    sawMessages(e, text) {
-      let page;
-      try {
-        page = JSON.parse(text).page ?? [];
-      } catch {
-        return;
-      }
+    sawMessages(e, page = []) {
       const first = e.seen === null;
       e.seen ??= new Set();
       let fresh = false;
@@ -255,19 +254,33 @@ async function workerMain() {
       }
       if (e.seen.size > 400) e.seen = new Set(page.map((m) => m._id));
       // the open channel is marked read when a new message shows (useMarkRead)
-      if (fresh) {
+      if (fresh && delta && this.deltaCaps) {
+        // the app clears the badge itself and tells the server a bit later
+        const at = page[0]._creationTime;
+        this.applyDeltas(WS_ID, [{ kind: "read", target: this.view.channelId ?? this.view.conversationId, at }]);
+        this.readTimer ??= setTimeout(() => this.flushRead(), 5000 * (1 + Math.random()));
+      } else if (fresh) {
         void this.rpc("unread.markRead", { workspaceId: WS_ID, ...this.view }).then(() => {
           if (!(delta && this.deltaCaps)) this.invalidate(["unread.get"]); // with deltas: the server's "read" event
         });
       }
     }
+    async flushRead() {
+      if (!this.readTimer) return;
+      clearTimeout(this.readTimer);
+      this.readTimer = null;
+      await this.rpc("unread.markRead", { workspaceId: WS_ID, ...this.view });
+    }
     /** remote.ts applyDeltas */
     applyDeltas(ws, list) {
       const deltas = list.filter(isDelta);
       for (const [k, e] of this.entries) {
-        if (!KEPT.has(e.name) || (typeof ws === "string" && e.args.workspaceId !== ws)) continue;
-        const r = applyToQuery(e, deltas);
+        const mine = KEPT.has(e.name) ? deltas.filter((d) => concerns(e, d)) : [];
+        if (!mine.length) continue;
+        const r = applyToQuery(e, mine);
+        if (r.data !== e.data) e.etag = undefined;
         e.data = r.data;
+        if (e.name === "messages.get" && r.data) this.sawMessages(e, r.data.page);
         if (r.refetch) void this.load(k);
       }
     }
@@ -290,7 +303,7 @@ async function workerMain() {
       this.cookie = [].concat(r.headers["set-cookie"] ?? []).map((c) => c.split(";")[0]).join("; ");
       for (const k of this.entries.keys()) void this.load(k);
       const { ticket } = JSON.parse((await request(this.api, this.ai, "/api/auth/ws-ticket", {}, this.cookie)).text);
-      const caps = delta ? "&caps=delta" : "";
+      const caps = delta ? "&caps=delta,facts" : "";
       const ws = new WebSocket(`${this.api.replace(/^http/, "ws")}/api/ws?ticket=${encodeURIComponent(ticket)}${caps}`, { headers: { origin: ORIGIN } });
       this.ws = ws;
       ws.onmessage = (ev) => {
@@ -370,12 +383,17 @@ async function workerMain() {
   await tick();
   await sleep(delta ? 4000 : 1500);
   // delta clients: does what they kept match a fresh answer?
-  if (delta) stats.drift = await checkDrift(live);
+  if (delta) {
+    await Promise.all(live.map((c) => c.flushRead())); // what leaving the channel does
+    await sleep(1000);
+    stats.drift = await checkDrift(live);
+  }
   for (const c of live) c.ws?.close();
   parentPort.postMessage({ stats });
 
   async function checkDrift(cs) {
-    const out = { clients: 0, unreadGet: 0, channelsGet: 0, examples: [] };
+    const out = { clients: 0, unreadGet: 0, channelsGet: 0, messagesGet: 0, examples: [] };
+    const ids = (d) => [d?.page?.map((m) => m._id), d?.isDone, d?.continueCursor];
     const strip = (m) => JSON.stringify(Object.fromEntries(Object.entries(m ?? {}).sort().map(([k, v]) => [k, [v.unread, v.mentions, v.last]])));
     // lastActivity matters for the channels you're in (sidebar sort); others'
     // only refresh with the list itself, as before deltas
@@ -383,13 +401,14 @@ async function workerMain() {
     for (let i = 0; i < cs.length; i += 8) {
       await Promise.all(cs.slice(i, i + 8).map(async (c) => {
         for (const e of c.entries.values()) {
-          if (!KEPT.has(e.name) || e.inflight || e.dirty) continue;
+          if (!["unread.get", "channels.get", "messages.get"].includes(e.name) || e.inflight || e.dirty) continue;
           const res = await request(c.api, c.ai, `/api/rpc/${e.name}`, e.args, c.cookie).catch(() => null);
           if (!res || res.status >= 400) continue;
           const fresh = JSON.parse(res.text);
-          const same = e.name === "unread.get" ? strip(e.data) === strip(fresh) : acts(e.data) === acts(fresh);
+          const same =
+            e.name === "unread.get" ? strip(e.data) === strip(fresh) : e.name === "channels.get" ? acts(e.data) === acts(fresh) : JSON.stringify(ids(e.data)) === JSON.stringify(ids(fresh));
           if (!same) {
-            out[e.name === "unread.get" ? "unreadGet" : "channelsGet"]++;
+            out[{ "unread.get": "unreadGet", "channels.get": "channelsGet", "messages.get": "messagesGet" }[e.name]]++;
             if (out.examples.length < 3) out.examples.push({ user: c.i, query: e.name, kept: e.name === "unread.get" ? e.data : undefined, fresh: e.name === "unread.get" ? fresh : undefined });
           }
         }
@@ -409,6 +428,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ---- main --------------------------------------------------------------------
 
 function pidOnPort(port) {
+  if (process.platform === "linux") {
+    const out = execFileSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8" });
+    return +(/pid=(\d+)/.exec(out)?.[1] ?? 0) || null;
+  }
   const out = execFileSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8" });
   for (const l of out.split("\n")) {
     const p = l.trim().split(/\s+/);
@@ -416,10 +439,20 @@ function pidOnPort(port) {
   }
   return null;
 }
-/** One long-lived PowerShell printing "<ms> <pid> <cpu s> <bytes>" every 2 s (no blocking calls). */
+/** CPU and memory every 2 s. Windows: one long-lived PowerShell printing "<ms> <pid> <cpu s> <bytes>" every 2 s (no blocking calls). */
 function startSampler(pids) {
   const samples = [];
   if (!pids.length) return { samples, stop() {} };
+  if (process.platform === "linux") {
+    const timer = setInterval(() => {
+      for (const pid of pids) {
+        // after the name in parentheses: utime and stime (ticks of 10 ms), rss (pages of 4 KB)
+        const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1).split(" ");
+        samples.push({ t: Date.now(), pid, cpu: (+f[11] + +f[12]) / 100, mem: +f[21] * 4096 });
+      }
+    }, 2000);
+    return { samples, stop: () => clearInterval(timer) };
+  }
   const ps = `while ($true) { $t = [DateTimeOffset]::Now.ToUnixTimeMilliseconds(); Get-Process -Id ${pids.join(",")} | ForEach-Object { "$t $($_.Id) $($_.CPU) $($_.WorkingSet64)" }; Start-Sleep -Milliseconds 2000 }`;
   const child = spawn("powershell", ["-NoProfile", "-Command", ps], { stdio: ["ignore", "pipe", "ignore"] });
   let buf = "";
@@ -524,7 +557,7 @@ async function run(o) {
     pgXactPerSec: Math.round((pg1?.xact - pg0?.xact) / pgSecs),
     pgRowsReadPerSec: Math.round((pg1?.ret + pg1?.fetched - pg0?.ret - pg0?.fetched) / pgSecs),
     drift: o.client === "delta"
-      ? results.reduce((a, r) => ({ clients: a.clients + r.drift.clients, unreadGet: a.unreadGet + r.drift.unreadGet, channelsGet: a.channelsGet + r.drift.channelsGet, examples: a.examples.concat(r.drift.examples).slice(0, 3) }), { clients: 0, unreadGet: 0, channelsGet: 0, examples: [] })
+      ? results.reduce((a, r) => ({ clients: a.clients + r.drift.clients, unreadGet: a.unreadGet + r.drift.unreadGet, channelsGet: a.channelsGet + r.drift.channelsGet, messagesGet: a.messagesGet + r.drift.messagesGet, examples: a.examples.concat(r.drift.examples).slice(0, 3) }), { clients: 0, unreadGet: 0, channelsGet: 0, messagesGet: 0, examples: [] })
       : undefined,
     topRpcs: Object.fromEntries(Object.entries(reqs).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => [k, +(v / secs).toFixed(1)])),
   };

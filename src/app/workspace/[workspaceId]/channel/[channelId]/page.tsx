@@ -36,7 +36,7 @@ export default function ChannelPage() {
   const { data: channel, isLoading: loadingChannel } = useGetChannel({ id: channelId });
   const { results: messages, status, loadMore } = useGetMessages({ channelId });
   // only members have a read marker to move
-  const newSince = useMarkRead(workspaceId, channel?.isMember ? { channelId } : {}, messages[0]?._id);
+  const newSince = useMarkRead(workspaceId, channel?.isMember ? { channelId } : {}, messages[0]);
 
   if (loadingChannel || status === "LoadingFirstPage") return <MessagesSkeleton />;
 
