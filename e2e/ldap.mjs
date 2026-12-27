@@ -74,8 +74,8 @@ tryRun(() => setMember(GROUP_USERS, "kamran", false));
 tryRun(() => setMember(GROUP_CREDIT, "leyla", true));
 tryRun(() => setType("leyla", "staff"));
 const channels = Object.fromEntries(sql(`SELECT name, id FROM channels WHERE workspace_id = '${WS}'`).split("\n").map((l) => l.split("|")));
-const IT = channels["it-dəstək"];
-const CREDIT = channels["kredit-şöbəsi"];
+const IT = channels["it-support"];
+const CREDIT = channels["finance"];
 
 await step("Admin signs in; directory sync is on", async () => {
   const r = await api.post("/api/auth/signin", { data: { email: "demo@openping.local", password: "demo1234" } });
@@ -89,7 +89,7 @@ await step("Directory groups can be browsed", async () => {
   return groups.some((g) => g.dn === GROUP_USERS) && !groups.some((g) => g.dn === GROUP_CREDIT);
 });
 
-await step("Map groups: openping-users → workspace + #it-dəstək, credit-dept → #kredit-şöbəsi", async () => {
+await step("Map groups: openping-users → workspace + #it-support, credit-dept → #finance", async () => {
   for (const m of (await rpc("ldap.status")).maps) await rpc("ldap.removeMap", { id: m.id });
   await rpc("ldap.saveMap", { groupDn: GROUP_USERS, role: "member", channelIds: [IT] });
   await rpc("ldap.saveMap", { groupDn: "CN=Credit-Dept, OU=Groups, DC=openping, DC=local", role: "member", channelIds: [CREDIT] });
@@ -115,7 +115,7 @@ await step("Add: kamran joins the AD group → after sync he has an account, mem
   return memberOf("kamran@openping.local") === "member" && inChannel("kamran@openping.local", IT) && pw === "!sso";
 });
 
-await step("Channel mapping applies to existing members too (leyla → #kredit-şöbəsi)", async () =>
+await step("Channel mapping applies to existing members too (leyla → #finance)", async () =>
   inChannel("leyla@openping.local", CREDIT)
 );
 

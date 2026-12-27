@@ -454,7 +454,10 @@ await step("Huddle: both join and hear each other (LiveKit)", async () => {
   await B.goto(`${ws}/channel/c_0`);
   await A.getByRole("button", { name: /^Huddle$/ }).click();
   await until(() => B.getByRole("button", { name: /Join · 1/ }).isVisible());
-  await B.getByRole("button", { name: /Join · 1/ }).click();
+  // the ringing card sits over the header button: answer from it, as people do
+  const ring = B.getByRole("alertdialog", { name: /is calling/ });
+  if (await until(() => ring.isVisible())) await ring.getByRole("button", { name: "Join" }).click();
+  else await B.getByRole("button", { name: /Join · 1/ }).click();
   const ok = await until(async () =>
     (await A.locator("audio[data-huddle]").count()) > 0 && (await B.locator("audio[data-huddle]").count()) > 0, 15000);
   await A.screenshot({ path: join(OUT, "huddle.png") });
@@ -655,7 +658,7 @@ await step("Emoji: ':thumbsu' suggests 👍, ':tada:' converts", async () => {
 await step("Forward message → arrives quoted in another channel with a note", async () => {
   await A.goto(`${ws}/channel/c_0`);
   await moreAction(A, `uparrow ${RUN}`, /Forward message/);
-  await A.getByLabel("Forward to").fill("elanlar");
+  await A.getByLabel("Forward to").fill("announcements");
   await A.getByRole("option").first().click();
   await A.getByLabel("Message", { exact: true }).fill(`fwd ${RUN}`);
   await A.getByRole("button", { name: "Forward", exact: true }).click();
@@ -710,8 +713,8 @@ await step("Threads page lists my thread with its reply; DMs list has no duplica
   // parallel "open DM" calls must not create two conversations
   await Promise.all([1, 2, 3].map(() => rpcIn(A, "conversations.createOrGet", { workspaceId: "ws_main", memberId: "m_nigar" })));
   await A.goto(`${ws}/dms`);
-  await until(() => A.getByText("Nigar Əliyeva").first().isVisible());
-  const once = (await A.locator("main, body").getByRole("link", { name: /Nigar Əliyeva/ }).count()) <= 2; // sidebar + list
+  await until(() => A.getByText("Nigar Aliyeva").first().isVisible());
+  const once = (await A.locator("main, body").getByRole("link", { name: /Nigar Aliyeva/ }).count()) <= 2; // sidebar + list
   return listed && panel && once;
 });
 
@@ -744,7 +747,7 @@ await step("Bare URLs in messages become links", async () => {
 
 await step("#channel in a message links to the channel (no page reload)", async () => {
   await A.goto(`${ws}/channel/c_0`);
-  await send(A, `chan ${RUN} bax #elanlar`);
+  await send(A, `chan ${RUN} bax #announcements`);
   const a = msg(A, `chan ${RUN}`).locator('a.os-channel[href$="/channel/c_3"]');
   if (!(await until(() => a.isVisible()))) return false;
   await A.evaluate(() => (window.__noReload = true));
@@ -752,15 +755,15 @@ await step("#channel in a message links to the channel (no page reload)", async 
   return until(async () => A.url().endsWith("/channel/c_3") && (await A.evaluate(() => window.__noReload === true)));
 });
 
-await step("Composer: '#ela' suggests #elanlar, Enter inserts it", async () => {
+await step("Composer: '#ann' suggests #announcements, Enter inserts it", async () => {
   await A.goto(`${ws}/channel/c_0`);
   const c = composer(A);
   await c.click();
-  await c.pressSequentially(`chan2 ${RUN} #ela`, { delay: 20 });
-  const opt = A.getByRole("option", { name: /elanlar/ });
+  await c.pressSequentially(`chan2 ${RUN} #ann`, { delay: 20 });
+  const opt = A.getByRole("option", { name: /announcements/ });
   const suggested = await until(() => opt.isVisible());
   await A.keyboard.press("Enter");
-  const inserted = await until(async () => (await c.innerText()).includes("#elanlar"));
+  const inserted = await until(async () => (await c.innerText()).includes("#announcements"));
   await A.keyboard.press("Enter");
   const linked = await until(() => msg(A, `chan2 ${RUN}`).locator("a.os-channel").isVisible());
   return suggested && inserted && linked;
@@ -787,14 +790,14 @@ await step("Thread reply 'Also send to #channel' shows in the channel as 'replie
 await step("Search modifiers: in:#channel, from:me, has:link narrow results", async () => {
   const s = (query) => rpcIn(A, "search.messages", { workspaceId: "ws_main", query, tzOffset: 0 });
   const inGeneral = await s(`${RUN} in:#general`);
-  const inOther = await s(`${RUN} in:#elanlar`);
+  const inOther = await s(`${RUN} in:#announcements`);
   const fromMe = await s(`${RUN} from:me`);
   const fromAysel = await s(`${RUN} from:@aysel`);
   const links = await s(`${RUN} has:link`);
   return (
     inGeneral.length > 0 &&
     inGeneral.every((h) => h.location.label === "#general") &&
-    inOther.every((h) => h.location.label === "#elanlar") &&
+    inOther.every((h) => h.location.label === "#announcements") &&
     fromMe.length > 0 &&
     fromMe.every((h) => h.message.user.name.startsWith("Demo")) &&
     fromAysel.every((h) => h.message.user.name.startsWith("Aysel")) &&
@@ -828,7 +831,7 @@ await step("Profile panel 'Message' opens the DM; reaction tooltip names who rea
   await row.locator("button:not([aria-label])", { hasText: "👀" }).first().hover();
   const tip = await until(() => A.getByText(/reacted with 👀/).first().isVisible());
   const named = tip && /Aysel/.test(await A.getByText(/reacted with 👀/).first().innerText());
-  await row.getByRole("button", { name: "Aysel Məmmədova" }).first().click();
+  await row.getByRole("button", { name: "Aysel Mammadova" }).first().click();
   await A.getByRole("button", { name: "Message", exact: true }).click();
   const dm = await until(() => A.url().includes("/member/m_aysel"));
   return named && dm;
@@ -986,16 +989,16 @@ await step("Recent searches: an opened result's query is listed when search is e
   await A.evaluate(() => localStorage.removeItem("openping.recentSearches.ws_main"));
   const input = A.locator("[cmdk-input]");
   await A.getByRole("button", { name: /^Search / }).click();
-  await input.fill("Hesabatı");
-  const item = A.locator("[cmdk-item]", { hasText: "görüşdən" }).first();
+  await input.fill("Noted");
+  const item = A.locator("[cmdk-item]", { hasText: "before the meeting" }).first();
   if (!(await until(() => item.isVisible()))) return false;
   await item.click();
   await A.getByRole("button", { name: /^Search / }).click();
   await input.fill("");
-  const recent = A.locator("[cmdk-item]", { hasText: "Hesabatı" }).first();
+  const recent = A.locator("[cmdk-item]", { hasText: "Noted" }).first();
   const listed = await until(() => recent.isVisible());
   await recent.click();
-  const rerun = (await input.inputValue()) === "Hesabatı";
+  const rerun = (await input.inputValue()) === "Noted";
   await A.keyboard.press("Escape");
   return listed && rerun;
 });
@@ -1088,7 +1091,7 @@ await step("Sidebar sort: Channels 'By most recent activity' puts the channel wi
   };
   await rpcIn(B, "messages.create", { workspaceId: "ws_main", channelId: "c_2", body: JSON.stringify({ ops: [{ insert: `sort ${RUN}\n` }] }) });
   await pick("By most recent activity");
-  const recent = await until(async () => (await names())[0] === "kredit-şöbəsi");
+  const recent = await until(async () => (await names())[0] === "finance");
   await pick("Alphabetically");
   const alpha = await until(async () => {
     const n = await names();
@@ -1193,7 +1196,7 @@ await step("User groups: create @handle on People › User groups; '@handle' aut
   await A.getByRole("button", { name: "Create user group" }).click();
   await A.getByLabel("Group name").fill(`Group ${RUN}`);
   await A.getByLabel("Group handle").fill(handle);
-  await A.getByLabel("Add Aysel Məmmədova").check();
+  await A.getByLabel("Add Aysel Mammadova").check();
   await A.getByRole("button", { name: "Create", exact: true }).click();
   const listed = await until(() => A.locator(`[data-group="${handle}"]`).isVisible());
   await rpcIn(B, "unread.markAllRead", { workspaceId: "ws_main" });
@@ -1324,7 +1327,7 @@ await step("Admin console: members can't open it; admin changes an account type 
   await A.getByRole("button", { name: /^Acmecorp/ }).first().click();
   await A.getByRole("menuitem", { name: "Admin console" }).click();
   await A.locator("[data-admin-members]").waitFor();
-  const role = A.getByLabel("Account type of Rauf Həsənov");
+  const role = A.getByLabel("Account type of Rauf Hasanov");
   await role.selectOption("admin");
   const promoted = await until(async () => (await role.inputValue()) === "admin");
   await role.selectOption("member");
@@ -1511,7 +1514,7 @@ await step("Data retention + legal hold: 'Apply now' deletes old messages, excep
   sqlValue(`UPDATE messages SET created_at = created_at - 400::bigint * 86400000 WHERE id IN ('${oldB}', '${oldA}')`);
   await A.goto(`${ws}/admin`);
   await adminNav(A, "Retention & legal hold").click();
-  await A.getByLabel("Person to hold").selectOption({ label: "Demo İstifadəçi" });
+  await A.getByLabel("Person to hold").selectOption({ label: "Demo User" });
   await A.getByLabel("Hold reason").fill(`Matter ${RUN}`);
   await A.getByRole("button", { name: "Place hold" }).click();
   const held = await until(() => A.locator('[data-legal-hold="demo@openping.local"]').isVisible());
@@ -1611,8 +1614,8 @@ await step("Sessions: 'Sign out of all other sessions' ends the other browser; a
     const thisIn = (await me(R1))?.email === "rauf@openping.local";
     // admin signs Rauf out everywhere
     await A.goto(`${ws}/admin`);
-    await A.getByRole("button", { name: "Sign out Rauf Həsənov" }).click();
-    const told = await until(() => A.getByText("Rauf Həsənov was signed out everywhere").isVisible());
+    await A.getByRole("button", { name: "Sign out Rauf Hasanov" }).click();
+    const told = await until(() => A.getByText("Rauf Hasanov was signed out everywhere").isVisible());
     const allOut = (await me(R1)) === null;
     // IP allowlist: a list without the admin's own address is refused
     await adminNav(A, "Authentication").click();
