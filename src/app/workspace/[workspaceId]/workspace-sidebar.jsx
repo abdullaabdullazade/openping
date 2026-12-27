@@ -1,7 +1,7 @@
 // The purple channel sidebar: team menu, quick links (Unreads / Threads /
 // Drafts), Starred, custom sections, Channels, Direct Messages, huddle bar.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -41,6 +41,7 @@ import { SectionNameDialog, useSections } from "@/features/sections/sections";
 import { setSort, sortBy, useSidebarSort } from "@/features/sections/sidebar-sort";
 import { useGetWorkspace } from "@/features/workspaces/api/use-get-workspace";
 import { useChannelId } from "@/hooks/use-channel-id";
+import { VirtualRows } from "@/hooks/use-long-list";
 import { useMemberId } from "@/hooks/use-member-id";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import { api } from "@/lib/backend/api";
@@ -79,17 +80,19 @@ const WorkspaceSidebar = () => {
   // conversations with unread messages (muted ones don't count, like Slack)
   const unreadCount = Object.entries(unread).filter(([id, u]) => u.unread && !isMuted(id)).length;
   const { data: dms } = useDmList({ workspaceId });
-  const convOf = (mid) => dms?.find((d) => d.memberId === mid)?.conversationId;
+  const dmOf = useMemo(() => new Map(dms?.map((d) => [d.memberId, d])), [dms]);
+  const convOf = (mid) => dmOf.get(mid)?.conversationId;
   const sort = useSidebarSort(workspaceId);
   const channels = channelsRaw && sortBy(channelsRaw, sort.channels, (c) => c.name, (c) => c.lastActivity ?? c._creationTime);
-  const lastDm = (mid) => dms?.find((d) => d.memberId === mid)?.lastTime ?? 0;
   // alphabetical lists you first (Slack); "recent" orders by the latest message
-  const dmMembers =
-    sort.dms === "recent"
-      ? sortBy(members ?? [], "recent", (m) => m.user.name ?? "", (m) => lastDm(m._id))
-      : sortBy(members ?? [], "alpha", (m) => m.user.name ?? "", () => 0).sort(
-          (a, b) => (b._id === member?._id) - (a._id === member?._id)
-        );
+  const myId = member?._id;
+  const dmMembers = useMemo(
+    () =>
+      sort.dms === "recent"
+        ? sortBy(members ?? [], "recent", (m) => m.user.name ?? "", (m) => dmOf.get(m._id)?.lastTime ?? 0)
+        : sortBy(members ?? [], "alpha", (m) => m.user.name ?? "", () => 0).sort((a, b) => (b._id === myId) - (a._id === myId)),
+    [members, sort.dms, dmOf, myId]
+  );
   const sortMenu = (section, label) => (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger
@@ -192,6 +195,12 @@ const WorkspaceSidebar = () => {
     ...dmMembers.filter((m) => isStarred(convOf(m._id))).map((m) => ({ at: starAt(convOf(m._id)), el: dmItem(m) })),
   ].sort((a, b) => a.at - b.at);
 
+  const otherDms = dmMembers.filter((m) => !isStarred(convOf(m._id)) && !sectionOf(convOf(m._id)));
+  // Alt+arrows go through the rows in the page: keep the ones they can go to
+  const openDm = otherDms.findIndex((m) => m._id === memberId);
+  const keepDms = [0, otherDms.length - 1, ...(openDm < 0 ? [] : [openDm - 1, openDm, openDm + 1])];
+  otherDms.forEach((m, i) => unread[convOf(m._id)]?.unread && keepDms.push(i));
+
   return (
     <div className="flex flex-col bg-[#5E2C5F] h-full overflow-y-auto os-scroll">
       <WorkspaceHeader workspace={workspace} isAdmin={member.role === "admin"} isGuest={isGuest} />
@@ -284,7 +293,9 @@ const WorkspaceSidebar = () => {
         menu={sortMenu("dms", "Direct Messages")}
         onNew={() => router.push(`/workspace/${workspaceId}/dms`)}
       >
-        {dmMembers.filter((m) => !isStarred(convOf(m._id)) && !sectionOf(convOf(m._id))).map(dmItem)}
+        <VirtualRows items={otherDms} rowHeight={28} keep={keepDms}>
+          {dmItem}
+        </VirtualRows>
       </WorkspaceSection>
       <DropdownMenu modal={false} open={!!menu} onOpenChange={(v) => !v && setMenu(null)}>
         <DropdownMenuTrigger asChild>

@@ -43,10 +43,14 @@ export const useSidebarSort = (ws: string) =>
     () => DEFAULTS
   );
 
+// one collator: localeCompare sets up a new one per call
+const byName = new Intl.Collator().compare;
+const byNameOnly = new Intl.Collator(undefined, { sensitivity: "base" }).compare;
+
 /** sort a copy: alphabetically by label, or newest activity first */
 export function sortBy<T>(items: T[], mode: SortMode, label: (x: T) => string, at: (x: T) => number) {
   const copy = [...items];
-  if (mode === "recent") copy.sort((a, b) => at(b) - at(a) || label(a).localeCompare(label(b)));
-  else copy.sort((a, b) => label(a).localeCompare(label(b), undefined, { sensitivity: "base" }));
+  if (mode === "recent") copy.sort((a, b) => at(b) - at(a) || byName(label(a), label(b)));
+  else copy.sort((a, b) => byNameOnly(label(a), label(b)));
   return copy;
 }

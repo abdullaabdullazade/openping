@@ -7,6 +7,7 @@ import { Search } from "lucide-react";
 import { PageShell } from "@/components/feed/page-shell";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useGetMembers } from "@/features/members/api/use-get-members";
+import { useGrowingList } from "@/hooks/use-long-list";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import { UserGroupsPanel } from "@/features/groups/groups";
 import { cn } from "@/lib/utils";
@@ -19,6 +20,7 @@ const PeoplePage = () => {
   const people = (data ?? []).filter((m) =>
     `${m.user.name} ${m.user.email}`.toLowerCase().includes(q.toLowerCase())
   );
+  const { shown, more } = useGrowingList(people);
   return (
     <PageShell title="People" actions={<span className="text-xs text-muted-foreground">{data?.length ?? 0} members</span>}>
       <div className="flex gap-4 border-b px-5 text-[14px]">
@@ -58,7 +60,7 @@ const PeoplePage = () => {
         </div>
       </div>
       <div className="px-5 pb-5 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-4">
-        {people.map((m) => (
+        {shown.map((m) => (
           <Link
             key={m._id}
             href={`/workspace/${workspaceId}/member/${m._id}`}
@@ -75,6 +77,7 @@ const PeoplePage = () => {
           </Link>
         ))}
       </div>
+      {more}
       </>
       )}
     </PageShell>

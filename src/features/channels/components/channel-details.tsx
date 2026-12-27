@@ -13,6 +13,7 @@ import { api } from "@/lib/backend/api";
 import { useMutation, useQuery } from "@/lib/backend/react";
 import type { ChannelView, Id } from "@/lib/backend/types";
 import { cn } from "@/lib/utils";
+import { useGrowingList } from "@/hooks/use-long-list";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import { useConfirm } from "@/hooks/use-confirm";
 import { useCurrentMember } from "@/features/members/api/use-current-member";
@@ -255,6 +256,7 @@ function Members({ channel, canManage }: { channel: ChannelView; canManage: bool
     return (all ?? []).filter((m) => set.has(m._id));
   }, [ids, all]);
   const shown = inChannel.filter((m) => (m.user.name ?? "").toLowerCase().includes(q.trim().toLowerCase()));
+  const list = useGrowingList(shown);
   const isGeneral = channel.name === "general";
 
   if (adding) return <AddPeople channel={channel} already={new Set(ids ?? [])} onDone={() => setAdding(false)} />;
@@ -279,7 +281,7 @@ function Members({ channel, canManage }: { channel: ChannelView; canManage: bool
             <span className="text-[15px] font-bold">Add people</span>
           </button>
         )}
-        {shown.map((m) => (
+        {list.shown.map((m) => (
           <div key={m._id} className="group flex items-center gap-3 px-4 py-2 hover:bg-[#f8f8f8]">
             <div className="relative">
               <Avatar className="size-9 rounded-md">
@@ -312,6 +314,7 @@ function Members({ channel, canManage }: { channel: ChannelView; canManage: bool
             )}
           </div>
         ))}
+        {list.more}
         {shown.length === 0 && <p className="px-4 py-6 text-center text-sm text-[#616061]">No matches</p>}
       </div>
     </div>
@@ -327,6 +330,7 @@ function AddPeople({ channel, already, onDone }: { channel: ChannelView; already
   const candidates = (all ?? []).filter(
     (m) => !already.has(m._id) && !picked.includes(m._id) && (m.user.name ?? "").toLowerCase().includes(q.trim().toLowerCase())
   );
+  const list = useGrowingList(candidates);
   const byId = (id: string) => all?.find((m) => m._id === id);
   const submit = async () => {
     try {
@@ -358,7 +362,7 @@ function AddPeople({ channel, already, onDone }: { channel: ChannelView; already
         />
       </div>
       <div className="max-h-56 overflow-y-auto rounded-lg border bg-white">
-        {candidates.map((m) => (
+        {list.shown.map((m) => (
           <button
             key={m._id}
             onClick={() => (setPicked((p) => [...p, m._id]), setQ(""))}
@@ -371,6 +375,7 @@ function AddPeople({ channel, already, onDone }: { channel: ChannelView; already
             <span className="text-[15px] font-bold">{m.user.name}</span>
           </button>
         ))}
+        {list.more}
         {candidates.length === 0 && <p className="px-4 py-4 text-center text-sm text-[#616061]">Everyone is already here</p>}
       </div>
       <div className="flex justify-end gap-2">

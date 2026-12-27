@@ -3,7 +3,7 @@
 // Channel header: name (opens details), star, topic, member faces + huddle +
 // "more" menu, then the Messages / Files / Pins tabs and the bookmarks bar.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { FaChevronDown } from "react-icons/fa";
 import { toast } from "sonner";
 import { Bell, BellOff, FileText, Info, Pin, Star, Link2, LogOut, MessageSquareText, MoreVertical } from "lucide-react";
@@ -110,8 +110,10 @@ const ChannelHeaderActions = ({
   const { data: members } = useGetMembers({ workspaceId });
   const leave = useMutation(api.channels.leave);
   const { muted, toggleMute } = usePref(workspaceId, { channelId: channel._id });
-  const inChannel = (members ?? []).filter((m) => ids?.includes(m._id));
-  const shown = inChannel.slice(0, 3);
+  const shown = useMemo(() => {
+    const inChannel = new Set(ids);
+    return (members ?? []).filter((m) => inChannel.has(m._id)).slice(0, 3);
+  }, [members, ids]);
 
   const copyLink = () => {
     navigator.clipboard

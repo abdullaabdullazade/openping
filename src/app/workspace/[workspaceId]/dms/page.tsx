@@ -8,6 +8,7 @@ import { EmptyState, PageShell } from "@/components/feed/page-shell";
 import { formatWhen } from "@/components/feed/message-card";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useDmList } from "@/features/extra/api";
+import { useGrowingList } from "@/hooks/use-long-list";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 
 const DmsPage = () => {
@@ -15,6 +16,7 @@ const DmsPage = () => {
   const { data, isLoading } = useDmList({ workspaceId });
   const [q, setQ] = useState("");
   const items = (data ?? []).filter((d) => d.user?.name?.toLowerCase().includes(q.toLowerCase()));
+  const { shown, more } = useGrowingList(items);
 
   return (
     <PageShell title="Direct messages">
@@ -32,7 +34,7 @@ const DmsPage = () => {
       {!isLoading && items.length === 0 && (
         <EmptyState icon={<MessagesSquare className="size-8" />} title="No conversations" text="Nobody matches that name." />
       )}
-      {items.map((d) => (
+      {shown.map((d) => (
         <Link
           key={d.memberId}
           href={`/workspace/${workspaceId}/member/${d.memberId}`}
@@ -53,6 +55,7 @@ const DmsPage = () => {
           </div>
         </Link>
       ))}
+      {more}
     </PageShell>
   );
 };

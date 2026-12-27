@@ -1,7 +1,8 @@
 // Purple top bar: back / forward / history on the left, the workspace search
 // (Ctrl/Cmd+K) in the middle and the shortcuts sheet on the right.
 
-import { Fragment, useEffect, useReducer, useState } from "react";
+import { Fragment, useEffect, useMemo, useReducer, useState } from "react";
+import { defaultFilter } from "cmdk";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, Clock, HelpCircle, Search } from "lucide-react";
 
@@ -78,6 +79,8 @@ const saveRecent = (ws: string, q: string) => {
   localStorage.setItem(recentKey(ws), JSON.stringify(next));
 };
 
+const MAX_PEOPLE = 50;
+
 const Toolbar = () => {
   const router = useRouter();
   const workspaceId = useWorkspaceId();
@@ -88,6 +91,19 @@ const Toolbar = () => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
+  // the palette ranks what it's given with this same filter: give it the best
+  // matches, not a row for each of a thousand people
+  const people = useMemo(() => {
+    const q = query.trim();
+    if (!open || !members) return [];
+    if (!q) return members.slice(0, MAX_PEOPLE);
+    return members
+      .map((m) => ({ m, score: defaultFilter(m.user.name ?? "", q) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_PEOPLE)
+      .map((x) => x.m);
+  }, [open, members, query]);
   // read straight from storage while search is open; "Clear" just re-renders
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const recent = open ? readRecent(workspaceId) : [];
@@ -239,7 +255,7 @@ const Toolbar = () => {
             </CommandGroup>
             <CommandSeparator />
             <CommandGroup heading="People">
-              {members?.map((m) => (
+              {people.map((m) => (
                 <CommandItem key={m._id} onSelect={() => openPath(`/workspace/${workspaceId}/member/${m._id}`)}>
                   {m.user.name}
                 </CommandItem>

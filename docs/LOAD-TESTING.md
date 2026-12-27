@@ -108,6 +108,13 @@ Server memory stayed under 750 MB. The 5 and 40 msg/s runs predate the last
 server change (no content over the socket in restricted workspaces). Such
 workspaces (IP allowlist, required 2FA, terms) still refetch messages.
 
+100 people on 2 of those CPUs (Postgres capped at 1 GB): 34 / 120 ms at
+1 msg/s, 18 / 28 ms at 10 msg/s, about 0.1 cores in all once connected.
+
+Opening a channel in that 1000-person workspace, in Chromium slowed down 4x:
+1.5-2.0 s (3.4-3.7 s before the sidebar drew only the people in view). Check
+the web app at this size with `node e2e/large-workspace.mjs`.
+
 LiveKit on the same 6 CPUs, 5 people per call:
 
 | Calls | CPU cores | RAM | Outgoing |
