@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::{Path, State},
-    http::{HeaderName, HeaderValue},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -289,6 +289,14 @@ fn q(value: impl Serialize) -> ApiResult<Out> {
 fn m(value: impl Serialize, ws: &str) -> ApiResult<Out> {
     Ok(Out { scoped: None, notify: None, value: serde_json::to_value(value)?, ws: Some(ws.to_string()), extra: vec![] })
 }
+/// A mutation only these people see (their own reminders, a new DM, ...).
+fn for_users(value: impl Serialize, ws: &str, users: Vec<String>, only: &[&str]) -> ApiResult<Out> {
+    scoped(value, ws, Some(Change::for_users(ws, users, only)))
+}
+/// A mutation everyone sees, in just these queries.
+fn for_workspace(value: impl Serialize, ws: &str, only: &[&str]) -> ApiResult<Out> {
+    scoped(value, ws, Some(Change::for_workspace(ws, only)))
+}
 /// A mutation whose realtime event is scoped (see realtime.rs).
 fn scoped(value: impl Serialize, ws: &str, change: Option<Change>) -> ApiResult<Out> {
     Ok(Out { scoped: change, ..m(value, ws)? })
@@ -432,6 +440,37 @@ impl Ctx<'_> {
             return Ok(None);
         }
         Ok(Some(Change { ws: ws.to_string(), scope: Some(scope), parts, ..Default::default() }))
+    }
+
+    async fn bookmarks_changed(&self, value: impl Serialize, ws: &str, channel: Option<String>, conv: Option<String>) -> ApiResult<Out> {
+        let only = ["bookmarks.list"];
+        // the same precedence as target_access: a channel wins
+        let conv = conv.filter(|_| channel.is_none());
+        scoped(value, ws, self.change_in(ws, (channel, conv), Scope::default(), &only, &only).await?)
+    }
+
+    /// `members` joined, left, were added to or removed from a channel: they
+    /// refetch everything, everyone else only what shows who is in it.
+    async fn membership_changed(&self, value: impl Serialize, ch: &ChannelRow, members: &[String]) -> ApiResult<Out> {
+        let refresh_users: Vec<String> = sqlx::query_scalar("SELECT user_id FROM members WHERE id = ANY($1) AND workspace_id = $2")
+            .bind(members).bind(&ch.workspace_id).fetch_all(self.db).await?;
+        // guests see only the people they share a channel with
+        let guests: Vec<String> = sqlx::query_scalar(
+            "SELECT m.user_id FROM channel_members cm JOIN members m ON m.id = cm.member_id WHERE cm.channel_id = $1 AND m.role = 'guest'",
+        )
+        .bind(&ch.id).fetch_all(self.db).await?;
+        let change = Change {
+            ws: ch.workspace_id.clone(),
+            scope: Some(Scope { channel_id: Some(ch.id.clone()), ..Default::default() }),
+            parts: vec![
+                Part::new(To::Workspace, &["channels.get", "channels.getById", "channels.members"]),
+                Part::new(To::Users(guests), &["members.get"]),
+            ],
+            members_changed: true,
+            refresh_users,
+            ..Default::default()
+        };
+        scoped(value, &ch.workspace_id, Some(change))
     }
 
     /// The unread.get / channels.get side of a new top-level message
@@ -1163,6 +1202,7 @@ pub async fn handle(
     MaybeUser(uid): MaybeUser,
     ClientIp(ip): ClientIp,
     Path(name): Path<String>,
+    headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
     let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
@@ -1188,6 +1228,9 @@ pub async fn handle(
         "mfa.enable" | "mfa.disable" | "mfa.recoveryCodes" => Some(&["mfa.status"]),
         _ => None,
     };
+    if let (None, None, Some(have)) = (only, &out.ws, headers.get(ETAG)) {
+        return tagged(&out.value, have);
+    }
     let mut hint = None;
     if let Some(only) = only {
         st.hub
@@ -1201,9 +1244,27 @@ pub async fn handle(
     // (remote.ts; without the header it refetches everything)
     let mut res = Json(out.value).into_response();
     if let Some(h) = hint.and_then(|h| HeaderValue::from_str(&h.to_string()).ok()) {
-        res.headers_mut().insert(HeaderName::from_static("x-openping-invalidate"), h);
+        res.headers_mut().insert(INVALIDATE, h);
     }
     Ok(res)
+}
+
+/// Sent by the client with a query: the tag of the answer it holds ("" for
+/// none). The answer carries its own tag.
+pub const ETAG: HeaderName = HeaderName::from_static("x-openping-etag");
+/// What a mutation touched, for the caller's own client.
+pub const INVALIDATE: HeaderName = HeaderName::from_static("x-openping-invalidate");
+
+/// A query's answer, or an empty 204 when the client already holds the same
+/// one: most refetches change nothing, and lists like members.get are big.
+fn tagged(value: &Value, have: &HeaderValue) -> ApiResult<Response> {
+    use sha2::{Digest, Sha256};
+    let body = serde_json::to_vec(value)?;
+    let tag: String = Sha256::digest(&body)[..12].iter().map(|b| format!("{b:02x}")).collect();
+    if have.as_bytes() == tag.as_bytes() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Ok(([(ETAG, tag.as_str()), (header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// Realtime event for a mutation: scoped when the handler described one,
@@ -1217,6 +1278,10 @@ async fn publish_out(st: &AppState, ws: &str, scoped: Option<Change>, extra: &[S
             }
             change.notify = notify;
             st.hub.publish_change(&st.db, &change).await;
+            if !change.refresh_users.is_empty() {
+                st.hub.publish_direct(&st.db, &change.refresh_users, json!({ "type": "invalidate", "workspaceId": ws })).await;
+                return None;
+            }
             Some(change.hint())
         }
         None => {
@@ -1802,7 +1867,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             sqlx::query("INSERT INTO channel_members (channel_id, member_id, joined_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(&ch.id).bind(&me.id).bind(now_ms()).execute(c.db).await?;
             mark_read(c.db, &me.id, &ch.id).await?;
-            m(&ch.id, &ch.workspace_id)
+            c.membership_changed(&ch.id, &ch, &[me.id]).await
         }
         "channels.leave" => {
             #[derive(Deserialize)]
@@ -1815,7 +1880,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             }
             sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND member_id = $2")
                 .bind(&ch.id).bind(&me.id).execute(c.db).await?;
-            m(&ch.id, &ch.workspace_id)
+            c.membership_changed(&ch.id, &ch, &[me.id]).await
         }
         "channels.members" => {
             #[derive(Deserialize)]
@@ -1853,7 +1918,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             )
             .bind(&ch.id).bind(&a.member_ids).bind(&ch.workspace_id).bind(now_ms())
             .execute(c.db).await?.rows_affected();
-            m(added, &ch.workspace_id)
+            c.membership_changed(added, &ch, &a.member_ids).await
         }
         "channels.removeMember" => {
             #[derive(Deserialize)]
@@ -1870,7 +1935,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             }
             sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND member_id = $2")
                 .bind(&ch.id).bind(&a.member_id).execute(c.db).await?;
-            m(&ch.id, &ch.workspace_id)
+            c.membership_changed(&ch.id, &ch, &[a.member_id]).await
         }
 
         // ---- members
@@ -1904,7 +1969,9 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             sqlx::query("UPDATE members SET status_emoji = $2, status_text = $3, status_expires_at = $4 WHERE id = $1")
                 .bind(&me.id).bind(emoji).bind(text).bind(a.expires_at)
                 .execute(c.db).await?;
-            m(&me.id, &a.workspace_id)
+            // messages show their author's status next to the name
+            let shown = ["members.get", "members.getById", "members.current", "messages.get", "messages.getById", "threads.list"];
+            for_workspace(&me.id, &a.workspace_id, &shown)
         }
         "members.setAway" => {
             #[derive(Deserialize)]
@@ -1913,7 +1980,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let a: A = args(a)?;
             let me = c.require_member(&a.workspace_id).await?;
             sqlx::query("UPDATE members SET away = $2 WHERE id = $1").bind(&me.id).bind(a.away).execute(c.db).await?;
-            m(&me.id, &a.workspace_id)
+            for_workspace(&me.id, &a.workspace_id, &["members.get", "members.getById", "members.current", "presence.get"])
         }
         // ---- Slack "Pause notifications" (do not disturb)
         "dnd.get" => {
@@ -1981,7 +2048,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     sqlx::query("DELETE FROM dnd_schedule WHERE user_id = $1").bind(&me.user_id).execute(c.db).await?;
                 }
             }
-            m(&me.id, &a.workspace_id)
+            for_workspace(&me.id, &a.workspace_id, &["dnd.get", "dnd.getSchedule"])
         }
         "dnd.set" => {
             #[derive(Deserialize)]
@@ -2001,7 +2068,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     sqlx::query("DELETE FROM dnd WHERE user_id = $1").bind(&me.user_id).execute(c.db).await?;
                 }
             }
-            m(&me.id, &a.workspace_id)
+            for_workspace(&me.id, &a.workspace_id, &["dnd.get"])
         }
         "members.updateProfile" => {
             #[derive(Deserialize)]
@@ -2534,7 +2601,10 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 .fetch_one(c.db).await?;
                 return q(id);
             }
-            m(&id, &a.workspace_id)
+            let users: Vec<String> = sqlx::query_scalar("SELECT user_id FROM members WHERE id IN ($1, $2)")
+                .bind(&me.id).bind(&a.member_id).fetch_all(c.db).await?;
+            // (a guest sees the people they have a DM with)
+            for_users(&id, &a.workspace_id, users, &["dms.list", "unread.get", "members.get", "members.getById"])
         }
 
         // ---- messages
@@ -2718,6 +2788,9 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let mut change = c.change_in(&a.workspace_id, place, scope, &members, &readers).await?;
             if let (Some(ch), Some(counted)) = (change.as_mut(), counted) {
                 c.unread_parts(ch, &me, &text, counted, read_at).await?;
+            }
+            if let Some(ch) = change.as_mut() {
+                ch.parts.push(Part::new(To::Users(vec![me.user_id.clone()]), &["messages.sent"]));
             }
             // a reply shows in the Activity of whoever started the thread
             if let (Some(ch), Some(r)) = (change.as_mut(), &root) {
@@ -3268,7 +3341,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 ).bind(&id).bind(now_ms()).bind(&ws).bind(&a.channel_id)
                 .bind(if a.channel_id.is_some() { None } else { a.conversation_id.clone() })
                 .bind(&title).bind(&url).bind(&me.id).execute(c.db).await?;
-                return m(id, &ws);
+                return c.bookmarks_changed(id, &ws, a.channel_id, a.conversation_id).await;
             }
             let Some(id) = a.id else { return Err(bad("id required")) };
             let row: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT channel_id, conversation_id FROM bookmarks WHERE id = $1")
@@ -3276,7 +3349,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let Some((chid, cvid)) = row else { return Err(ApiError::NotFound("Bookmark not found".into())) };
             let (ws, _) = c.target_access(&chid, &cvid, true).await?;
             sqlx::query("UPDATE bookmarks SET title = $2, url = $3 WHERE id = $1").bind(&id).bind(&title).bind(&url).execute(c.db).await?;
-            m(id, &ws)
+            c.bookmarks_changed(id, &ws, chid, cvid).await
         }
         "bookmarks.remove" => {
             #[derive(Deserialize)]
@@ -3288,7 +3361,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             // like Slack: anyone who can post in the conversation can remove its bookmarks
             let (ws, _) = c.target_access(&chid, &cvid, true).await?;
             sqlx::query("DELETE FROM bookmarks WHERE id = $1").bind(&a.id).execute(c.db).await?;
-            m(true, &ws)
+            c.bookmarks_changed(true, &ws, chid, cvid).await
         }
 
         "pins.list" => {
@@ -3591,7 +3664,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             if alone == 1 {
                 ring_huddle(c, &me.id, &hid, &a.workspace_id, a.channel_id.as_deref(), a.conversation_id.as_deref()).await?;
             }
-            m(&hid, &a.workspace_id)
+            for_workspace(&hid, &a.workspace_id, crate::realtime::HUDDLE_QUERIES)
         }
         "huddles.leave" => {
             #[derive(Deserialize)]
@@ -3602,7 +3675,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let mut tx = c.db.begin().await?;
             leave_huddles(&mut tx, &me.id).await?;
             tx.commit().await?;
-            m(Value::Null, &a.workspace_id)
+            for_workspace(Value::Null, &a.workspace_id, crate::realtime::HUDDLE_QUERIES)
         }
         // Credentials for the huddle's audio room on the self-hosted LiveKit.
         "huddles.token" => {
@@ -3680,17 +3753,17 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                        JOIN channel_members cm ON cm.channel_id = ch.id AND cm.member_id = $2
                        WHERE ch.workspace_id = $1 AND ch.archived_at IS NULL
                      UNION ALL
-                     SELECT id FROM conversations WHERE workspace_id = $1 AND $2 IN (member_one_id, member_two_id)),
-                   unread AS (
-                     SELECT m.*, row_number() OVER (PARTITION BY t.id ORDER BY m.created_at DESC) rn
-                     FROM targets t
-                     LEFT JOIN read_state rs ON rs.member_id = $2 AND rs.target_id = t.id
-                     -- one indexed lookup per channel / DM (an OR join scans every message)
-                     CROSS JOIN LATERAL (
-                       SELECT * FROM messages x WHERE x.channel_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $3)
-                       UNION ALL
-                       SELECT * FROM messages x WHERE x.conversation_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $3)) m)
-                   SELECT {} FROM unread m WHERE rn <= 20 ORDER BY m.created_at"#,
+                     SELECT id FROM conversations WHERE workspace_id = $1 AND $2 IN (member_one_id, member_two_id))
+                   SELECT {} FROM targets t
+                   LEFT JOIN read_state rs ON rs.member_id = $2 AND rs.target_id = t.id
+                   -- the newest 20 per channel / DM, straight from the index
+                   CROSS JOIN LATERAL (
+                     (SELECT * FROM messages x WHERE x.channel_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $3)
+                      ORDER BY x.created_at DESC LIMIT 20)
+                     UNION ALL
+                     (SELECT * FROM messages x WHERE x.conversation_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $3)
+                      ORDER BY x.created_at DESC LIMIT 20)) m
+                   ORDER BY m.created_at"#,
                 msg_cols("m")
             ))
             .bind(&a.workspace_id).bind(&me.id).bind(me.created_at)
@@ -4113,7 +4186,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             .bind(&id).bind(now).bind(&a.workspace_id).bind(&me.id).bind(&me.user_id).bind(&a.body).bind(&a.image)
             .bind(&a.channel_id).bind(&conversation_id).bind(&a.parent_message_id).bind(a.send_at)
             .execute(c.db).await?;
-            Ok(Out { extra: vec![me.user_id.clone()], ..m(&id, &a.workspace_id)? })
+            for_users(&id, &a.workspace_id, vec![me.user_id], &["scheduled.list"])
         }
         "scheduled.list" => {
             #[derive(Deserialize)]
@@ -4192,7 +4265,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     .bind(&a.id).bind(a.send_at).bind(&a.body).execute(c.db).await?;
                 }
             }
-            Ok(Out { extra: vec![uid], ..m(&a.id, &ws)? })
+            for_users(&a.id, &ws, vec![uid], &["scheduled.list"])
         }
 
         // ---- reminders (/remind, "Remind me about this")
@@ -4225,7 +4298,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             )
             .bind(&id).bind(now).bind(&a.workspace_id).bind(&me.id).bind(&me.user_id).bind(&text).bind(a.remind_at).bind(&a.message_id)
             .execute(c.db).await?;
-            Ok(Out { extra: vec![me.user_id.clone()], ..m(&id, &a.workspace_id)? })
+            for_users(&id, &a.workspace_id, vec![me.user_id], &["reminders.list"])
         }
         "reminders.list" => {
             #[derive(Deserialize)]
@@ -4291,7 +4364,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                         .bind(&a.id).bind(t).execute(c.db).await?;
                 }
             }
-            Ok(Out { extra: vec![uid], ..m(&a.id, &ws)? })
+            for_users(&a.id, &ws, vec![uid], &["reminders.list"])
         }
         // roles & permissions, terms of service, announcement banner
         n if governance::handles(n) => governance::dispatch(c, n, a).await,
@@ -4307,7 +4380,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let ws = a["workspaceId"].as_str().ok_or_else(|| bad("workspaceId required"))?.to_string();
             let me = c.require_member(&ws).await?;
             let v = crate::recording::rpc(c.st, &me.id, &ws, name).await?;
-            if name == "huddles.recording" { q(v) } else { m(v, &ws) }
+            if name == "huddles.recording" { q(v) } else { for_workspace(v, &ws, crate::realtime::HUDDLE_QUERIES) }
         }
         "admin.huddleRecording" | "admin.setHuddleRecording" => {
             let ws = a["workspaceId"].as_str().ok_or_else(|| bad("workspaceId required"))?.to_string();
@@ -4652,8 +4725,9 @@ async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
                             "url": format!("/workspace/{}/drafts?tab=scheduled", s.workspace_id) }),
                 )
                 .await;
-            st.hub.publish(&st.db, &s.workspace_id, std::slice::from_ref(&s.user_id), None).await;
         }
+        // sent or not, their list of scheduled messages changed
+        st.hub.publish_change(&st.db, &Change::for_users(&s.workspace_id, vec![s.user_id], &["scheduled.list"])).await;
     }
 
     #[derive(FromRow)]
@@ -4688,7 +4762,7 @@ async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
                 json!({ "type": "notify", "title": "Reminder", "body": r.text, "url": url }),
             )
             .await;
-        st.hub.publish(&st.db, &r.workspace_id, std::slice::from_ref(&r.user_id), None).await;
+        st.hub.publish_change(&st.db, &Change::for_users(&r.workspace_id, vec![r.user_id], &["reminders.list"])).await;
     }
     Ok(())
 }

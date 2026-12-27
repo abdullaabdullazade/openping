@@ -4,7 +4,7 @@
 // Server mode: joins the huddle's room on the self-hosted LiveKit SFU, so
 // participants hear each other. Mock mode: local microphone only.
 
-import { DisconnectReason, Room, RoomEvent, Track } from "livekit-client";
+import type { Room, Track } from "livekit-client";
 import { BACKEND_MODE } from "@/lib/backend/mode";
 import { rpc } from "@/lib/backend/remote";
 
@@ -76,6 +76,19 @@ export const micStore = {
   server: (): State => initial,
 };
 
+// LiveKit is a third of the page's JavaScript, so it loads apart from the page:
+// in the background once the page is idle (preloadHuddle), so that joining a
+// call finds it ready.
+let livekit: Promise<typeof import("livekit-client")> | null = null;
+const loadLiveKit = () =>
+  (livekit ??= import("livekit-client").catch((e) => {
+    livekit = null; // offline just then: the next call tries again
+    throw e;
+  }));
+export const preloadHuddle = () => {
+  if (BACKEND_MODE === "server") loadLiveKit().catch(() => {});
+};
+
 let room: Room | null = null;
 let stream: MediaStream | null = null;
 let ctx: AudioContext | null = null;
@@ -111,7 +124,7 @@ export async function startMic(workspaceId: string, huddleId: string) {
   const my = ++gen;
   set({ huddleId, connecting: true, error: null, muted: false, elsewhere: false });
   try {
-    if (BACKEND_MODE === "server") await connectLiveKit(workspaceId);
+    if (BACKEND_MODE === "server") await connectLiveKit(workspaceId, my);
     else await startLocal();
   } catch (e) {
     if (my === gen) set({ error: errMsg(e), muted: true });
@@ -119,9 +132,15 @@ export async function startMic(workspaceId: string, huddleId: string) {
   if (my === gen) set({ connecting: false });
 }
 
-async function connectLiveKit(workspaceId: string) {
-  const { url, token } = await rpc<{ url: string; token: string }>("huddles.token", { workspaceId });
-  const r = new Room();
+async function connectLiveKit(workspaceId: string, my: number) {
+  const [{ DisconnectReason, Room, RoomEvent, Track }, { url, token }] = await Promise.all([
+    loadLiveKit(),
+    rpc<{ url: string; token: string }>("huddles.token", { workspaceId }),
+  ]);
+  if (my !== gen) return; // left while it was connecting: don't open the microphone
+  // receive video at the size it is shown (none while hidden), and send only
+  // the sizes someone watches
+  const r = new Room({ adaptiveStream: { pixelDensity: "screen" }, dynacast: true });
   room = r;
   r.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
     if (track.kind === Track.Kind.Video) {
@@ -183,6 +202,7 @@ async function connectLiveKit(workspaceId: string) {
     set({ speaking: [] });
   });
   await r.connect(url, token);
+  if (my !== gen) return void r.disconnect();
   try {
     await r.localParticipant.setMicrophoneEnabled(true);
   } catch (e) {
@@ -223,7 +243,7 @@ export async function toggleMute() {
 }
 
 function addVideo(track: Track, identity: string, local: boolean) {
-  const source = track.source === Track.Source.ScreenShare ? "screen" : "camera";
+  const source = (track.source as string) === "screen_share" ? "screen" : "camera";
   const key = track.sid ?? `${identity}:${source}:${local}`;
   set({ videos: [...state.videos.filter((v) => v.key !== key), { key, identity, source, local, track }] });
 }

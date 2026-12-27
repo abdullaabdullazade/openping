@@ -37,6 +37,14 @@ pub fn pool_size() -> anyhow::Result<u32> {
     }
 }
 
+/// The main pool. JIT is off: the queries here are short, and compiling the
+/// bigger ones took Postgres ten times longer than running them.
+pub fn pool_options() -> anyhow::Result<PgPoolOptions> {
+    Ok(PgPoolOptions::new().max_connections(pool_size()?).after_connect(|conn, _| {
+        Box::pin(async move { sqlx::query("SET jit = off").execute(conn).await.map(|_| ()) })
+    }))
+}
+
 /// The direct (session) URL: DATABASE_DIRECT_URL, else DATABASE_URL.
 pub fn direct_url() -> String {
     non_empty("DATABASE_DIRECT_URL").unwrap_or_else(url)

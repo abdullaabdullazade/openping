@@ -45,11 +45,11 @@ export function subscribeOnline(l: () => void) {
 }
 
 /** fetch that records whether the server answered at all */
-async function call(url: string, body: unknown): Promise<Response> {
+async function call(url: string, body: unknown, headers?: Record<string, string>): Promise<Response> {
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       credentials: "same-origin",
       body: JSON.stringify(body ?? {}),
     });
@@ -84,8 +84,16 @@ export async function rpc<R>(name: string, args: unknown): Promise<R> {
  */
 export type InvalidateHint = { only?: string[]; scope?: Scope; covered?: string[] };
 
-async function rpcWithHint<R>(name: string, args: unknown): Promise<{ data: R; hint: InvalidateHint | null }> {
-  const res = await call(`/api/rpc/${name}`, args);
+const ETAG = "x-openping-etag";
+
+/** `etag`: the answer we hold ("" for none); `same` comes back when it still is the answer. */
+async function rpcWithHint<R>(
+  name: string,
+  args: unknown,
+  etag?: string
+): Promise<{ data: R; hint: InvalidateHint | null; etag?: string; same?: boolean }> {
+  const res = await call(`/api/rpc/${name}`, args, etag === undefined ? undefined : { [ETAG]: etag });
+  if (etag && res.status === 204) return { data: undefined as R, hint: null, etag, same: true };
   const text = await res.text();
   let data: unknown;
   try {
@@ -103,7 +111,7 @@ async function rpcWithHint<R>(name: string, args: unknown): Promise<{ data: R; h
   } catch {
     hint = null; // unreadable: refetch everything
   }
-  return { data: data as R, hint };
+  return { data: data as R, hint, etag: res.headers.get(ETAG) ?? undefined };
 }
 
 /**
@@ -131,6 +139,8 @@ type Entry = {
   listeners: Set<() => void>;
   /** consecutive failed first loads while the server was unreachable */
   retries?: number;
+  /** tag of the answer `data` holds; none once a delta changed it */
+  etag?: string;
   /** when the last answer arrived (Date.now()) */
   fetchedAt?: number;
   /** unread.get: the answer + deltas since (delta.ts) */
@@ -183,9 +193,16 @@ async function load(key: string) {
   const before = e.data;
   const wasLoaded = e.loaded;
   try {
-    const fresh = await rpc(e.name, e.args);
-    if (e.name === "unread.get") {
-      // read times heard over the socket still apply to this answer
+    const { data: fresh, etag, same } = await rpcWithHint(e.name, e.args, e.etag ?? "");
+    // (a delta that came in meanwhile dropped e.etag: ask again in full)
+    if (same && e.etag !== etag) e.dirty = true;
+    e.etag = same ? e.etag : etag;
+    if (same) {
+      // still what we show
+    } else if (e.name === "unread.get") {
+      // read times heard over the socket still apply to this answer, so what
+      // we show may differ from it
+      e.etag = undefined;
       e.track = trackUnread(fresh, e.track);
       e.data = share(e.data, e.track ? unreadView(e.track) : fresh);
     } else e.data = share(e.data, fresh);
@@ -357,6 +374,7 @@ function applyDeltas(ws: unknown, list: unknown[]) {
     const data = share(e.data, next);
     if (data !== e.data) {
       e.data = data;
+      e.etag = undefined;
       touched.add(key);
     }
   }

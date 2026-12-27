@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 import { useCurrentHuddle, useHuddle, useJoinHuddle } from "@/features/extra/api";
 import { useWorkspaceId } from "@/hooks/use-workspace-id";
 import type { Id } from "@/lib/backend/types";
-import { startMic } from "./mic";
+import { preloadHuddle, startMic } from "./mic";
 
 /** Header button: start or join the huddle of a channel/DM. */
 export const HuddleButton = ({
@@ -40,6 +40,7 @@ export const HuddleButton = ({
   return (
     <button
       onClick={onClick}
+      onPointerEnter={preloadHuddle}
       disabled={isPending || (!channelId && !conversationId)}
       className={cn(
         "flex items-center gap-x-1.5 border rounded-md px-2 h-7 text-xs font-semibold transition",

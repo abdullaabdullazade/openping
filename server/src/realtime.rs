@@ -26,9 +26,10 @@
 //!   per-recipient "mentioned" flag, only to users the part reaches anyway.
 //!
 //! Recipient lists come from a per-node cache of workspace / channel members.
-//! Every membership change ends with a workspace-wide `publish`, and that
-//! event clears the workspace from the cache on every node (plus a TTL, and
-//! a full clear after any bus gap), so lists can't stay stale.
+//! Every membership change ends with a workspace-wide `publish` or a change
+//! marked `members_changed`, and that event clears the workspace from the
+//! cache on every node (plus a TTL, and a full clear after any bus gap), so
+//! lists can't stay stale.
 
 mod redis;
 
@@ -190,9 +191,30 @@ pub struct Change {
     /// to date: a delta client (socket open, node sends deltas) skips them.
     #[serde(skip)]
     pub author_covered: Vec<String>,
+    /// Channel membership changed: every node drops the workspace's member
+    /// lists before it works out who hears this (and later) changes.
+    #[serde(rename = "membersChanged", default, skip_serializing_if = "std::ops::Not::not")]
+    pub members_changed: bool,
+    /// Users whose own access changed (joined, left, were added or removed):
+    /// they refetch everything, on top of `parts`.
+    #[serde(skip)]
+    pub refresh_users: Vec<String>,
 }
 
+/// What shows who is in which huddle.
+pub const HUDDLE_QUERIES: &[&str] = &["huddles.current", "huddles.get", "huddles.recording"];
+
 impl Change {
+    /// The whole workspace refetches just these queries.
+    pub fn for_workspace(ws: &str, only: &[&str]) -> Self {
+        Self { ws: ws.to_string(), parts: vec![Part::new(To::Workspace, only)], ..Default::default() }
+    }
+
+    /// Some people refetch just these queries.
+    pub fn for_users(ws: &str, users: Vec<String>, only: &[&str]) -> Self {
+        Self { ws: ws.to_string(), parts: vec![Part::new(To::Users(users), only)], ..Default::default() }
+    }
+
     /// What the author's own client should refetch right away (sent back as
     /// a response header so it doesn't wait for the WebSocket): the union of
     /// every part's queries, with the same scope.
@@ -463,7 +485,7 @@ impl Hub {
         ev["node"] = json!(crate::cluster::node_id());
         // before the spawned delivery below, so a scoped event published right
         // after a membership change can't be resolved from the old list
-        if is_workspace_wide(&ev) {
+        if clears_members(&ev) {
             self.forget_workspace(ev["ws"].as_str().unwrap_or_default());
         }
         let (hub, db2, local) = (self.clone(), db.clone(), ev.clone());
@@ -641,7 +663,7 @@ impl Hub {
             self.forget_sessions();
             return Ok(());
         }
-        if is_workspace_wide(&v) {
+        if clears_members(&v) {
             self.forget_workspace(v["ws"].as_str().unwrap_or_default());
         }
         self.deliver(db, &v).await
@@ -838,10 +860,10 @@ impl Hub {
     }
 }
 
-/// A full "workspace changed" event (`publish`), as opposed to a scoped
-/// change or a direct event: it may follow a membership change.
-fn is_workspace_wide(v: &Value) -> bool {
-    v["ws"].is_string() && v.get("parts").is_none() && v.get("direct").is_none()
+/// May this event follow a membership change? A full "workspace changed"
+/// (`publish`) may; a scoped change says so (`members_changed`).
+fn clears_members(v: &Value) -> bool {
+    v["ws"].is_string() && (v["membersChanged"] == true || (v.get("parts").is_none() && v.get("direct").is_none()))
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -1001,7 +1023,7 @@ pub fn spawn_huddle_sweeper(st: AppState) {
             wss.sort();
             wss.dedup();
             for ws in wss {
-                st.hub.publish(&st.db, &ws, &[], None).await;
+                st.hub.publish_change(&st.db, &Change::for_workspace(&ws, HUDDLE_QUERIES)).await;
             }
         }
     });
@@ -1059,7 +1081,7 @@ async fn drop_from_huddles_if_gone(st: &AppState, uid: &str) {
     }
     drop_empty_huddles(&st.db).await;
     for ws in left {
-        st.hub.publish(&st.db, &ws, &[], None).await;
+        st.hub.publish_change(&st.db, &Change::for_workspace(&ws, HUDDLE_QUERIES)).await;
     }
 }
 
@@ -1130,9 +1152,11 @@ mod tests {
         // the author's hint: union of every part's queries, same scope
         assert_eq!(c.hint(), json!({ "scope": { "channelId": "c1", "messageId": "m1" }, "only": ["activity.get", "messages.get", "presence.get", "unread.get"] }));
         // a scoped change is never mistaken for a full workspace refresh
-        assert!(!is_workspace_wide(&v));
-        assert!(is_workspace_wide(&json!({ "ws": "w", "extra": [] })));
-        assert!(!is_workspace_wide(&json!({ "direct": { "users": [] } })));
+        assert!(!clears_members(&v));
+        assert!(clears_members(&json!({ "ws": "w", "extra": [] })));
+        assert!(!clears_members(&json!({ "direct": { "users": [] } })));
+        // unless it says it changed who is in a channel
+        assert!(clears_members(&json!(Change { members_changed: true, ..c })));
     }
 
     #[test]

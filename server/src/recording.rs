@@ -26,6 +26,7 @@ use jsonwebtoken::{encode, EncodingKey, Header};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::realtime::{Change, HUDDLE_QUERIES};
 use crate::{
     auth::audit_at,
     error::{ApiError, ApiResult},
@@ -430,7 +431,7 @@ async fn tick(st: &AppState, rc: &RecordingConfig) -> anyhow::Result<()> {
                     .await?;
                 if n.rows_affected() == 1 {
                     stop_egress(st, rc, &egress).await;
-                    st.hub.publish(&st.db, &r.workspace_id, &[], None).await;
+                    st.hub.publish_change(&st.db, &Change::for_workspace(&r.workspace_id, HUDDLE_QUERIES)).await;
                 }
             }
         }
@@ -474,7 +475,7 @@ async fn tick(st: &AppState, rc: &RecordingConfig) -> anyhow::Result<()> {
                     .execute(&st.db)
                     .await?;
                 if n.rows_affected() == 1 {
-                    st.hub.publish(&st.db, &r.workspace_id, &[], None).await;
+                    st.hub.publish_change(&st.db, &Change::for_workspace(&r.workspace_id, HUDDLE_QUERIES)).await;
                 }
             }
             _ => {}
@@ -492,7 +493,7 @@ async fn fail(st: &AppState, r: &OpenRec, error: &str) {
         .execute(&st.db)
         .await;
     audit_at(&st.db, None, "huddles.recording_failed", json!({ "recordingId": r.id, "error": error }), Some(&r.workspace_id), None).await;
-    st.hub.publish(&st.db, &r.workspace_id, &[], None).await;
+    st.hub.publish_change(&st.db, &Change::for_workspace(&r.workspace_id, HUDDLE_QUERIES)).await;
 }
 
 /// Is this a whole recording file? MP4: the top-level boxes start with

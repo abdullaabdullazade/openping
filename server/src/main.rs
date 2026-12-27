@@ -41,7 +41,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use sqlx::postgres::PgPoolOptions;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 pub struct Config {
@@ -176,7 +175,7 @@ async fn run() -> anyhow::Result<()> {
     cfg.storage.init().await?;
     tracing::info!("files stored in {}", cfg.storage.describe());
 
-    let db = PgPoolOptions::new().max_connections(db::pool_size()?).connect(&db::url()).await?;
+    let db = db::pool_options()?.connect(&db::url()).await?;
     // LISTEN/NOTIFY, session advisory locks and the migration lock need a real
     // session: DATABASE_DIRECT_URL when DATABASE_URL goes through PgBouncer
     db::init_direct()?;
@@ -221,7 +220,8 @@ async fn run() -> anyhow::Result<()> {
         .allow_origin(origins)
         .allow_credentials(true)
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE, rpc::ETAG])
+        .expose_headers([rpc::ETAG, rpc::INVALIDATE]);
 
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))

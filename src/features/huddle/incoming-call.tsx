@@ -14,7 +14,7 @@ import { nativeNotify } from "@/components/notifications";
 import { useCurrentHuddle, useHuddle, useJoinHuddle } from "@/features/extra/api";
 import { setRingHandler, type RingEvent } from "@/lib/backend/remote";
 import type { Id } from "@/lib/backend/types";
-import { startMic } from "./mic";
+import { preloadHuddle, startMic } from "./mic";
 
 const RING_MS = 30_000;
 
@@ -95,6 +95,12 @@ export function IncomingCall({ workspaceId }: { workspaceId: Id<"workspaces"> })
   const [call, setCall] = useState<RingEvent | null>(null);
   const { mutate: join, isPending } = useJoinHuddle();
 
+  // have the call code ready before anyone calls, without slowing the page down
+  useEffect(() => {
+    const t = setTimeout(preloadHuddle, 3000);
+    return () => clearTimeout(t);
+  }, []);
+
   // the call's huddle, live: the caller hanging up stops the ringing
   const { data: huddle } = useHuddle({
     conversationId: (call?.conversationId ?? undefined) as Id<"conversations"> | undefined,
@@ -106,6 +112,7 @@ export function IncomingCall({ workspaceId }: { workspaceId: Id<"workspaces"> })
     setRingHandler((r) => {
       if (r.workspaceId !== workspaceId) return;
       setCall(r);
+      preloadHuddle();
       if (!document.hasFocus()) {
         void nativeNotify(
           {

@@ -295,6 +295,11 @@ sync locks) and the migration lock: about 3-6 connections per node. Without
 it everything uses `DATABASE_URL`, which is right when that is Postgres itself
 (or PgBouncer in session mode).
 
+The server turns Postgres JIT off for its connections (`SET jit = off`: it
+costs these short queries far more than it saves). Behind a transaction pooler
+a session setting doesn't stay with the client, so set it on the role instead:
+`ALTER ROLE openping SET jit = off;`
+
 - Local test: `docker compose --profile pgbouncer up -d` (PgBouncer on :4211
   in front of the dev Postgres on :4210), then
   `DATABASE_URL=postgres://openping:openping@localhost:4211/openping
