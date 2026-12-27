@@ -71,13 +71,21 @@ fn public_ip(ip: IpAddr) -> bool {
                 || v.is_multicast()
                 || v.is_documentation()
                 || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)) // 100.64/10 CGNAT
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64/10 CGNAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
+                || o[0] >= 240) // reserved
         }
         IpAddr::V6(v) => {
             if let Some(v4) = v.to_ipv4_mapped() {
                 return public_ip(IpAddr::V4(v4));
             }
             let s = v.segments();
+            // an IPv4 address behind NAT64 (64:ff9b::/96)
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let o = v.octets();
+                return public_ip(IpAddr::V4([o[12], o[13], o[14], o[15]].into()));
+            }
             !(v.is_loopback()
                 || v.is_unspecified()
                 || v.is_multicast()
@@ -105,6 +113,7 @@ async fn fetch(start: &str) -> Option<Preview> {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy() // a proxy would resolve the name again, past the check above
             .timeout(Duration::from_secs(5))
             .user_agent("Mozilla/5.0 (compatible; OpenPingBot/1.0; +link-preview)")
             .resolve(&host, addr)
@@ -142,7 +151,8 @@ fn decode(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(10)].find(';') else {
+        // bytes: a fixed cut could land inside a multi-byte character
+        let Some(end) = rest.bytes().take(10).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -278,8 +288,14 @@ mod tests {
     }
 
     #[test]
+    fn ampersand_before_multibyte_text() {
+        assert_eq!(decode("R&əəəəəəəə"), "R&əəəəəəəə");
+        assert_eq!(decode("a & Şəkil &amp; söz &#601;"), "a & Şəkil & söz ə");
+    }
+
+    #[test]
     fn blocks_private() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "::ffff:10.0.0.1"] {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "198.18.0.1", "240.0.0.1"] {
             assert!(!public_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(public_ip("8.8.8.8".parse().unwrap()));

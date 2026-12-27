@@ -3,6 +3,7 @@
 //!   like Mattermost's Actiance export),
 //! - Global Relay (one RFC 5322 MIME message per channel per day),
 //! - CSV (one row per message, edit and deletion).
+//!
 //! Pure functions over an [`Export`]: no database, no I/O except through the
 //! `fetch` (attachment bytes) and `sink` (archive entry) callbacks.
 

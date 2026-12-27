@@ -797,27 +797,6 @@ impl Ctx<'_> {
             .collect())
     }
 
-    /// Where a message lives, for "jump to" links.
-    async fn location(&self, msg: &MessageRow, me: &str) -> ApiResult<Value> {
-        let root = match &msg.parent_message_id {
-            Some(p) => self.message(p).await?,
-            None => None,
-        };
-        let channel_id = msg.channel_id.clone().or_else(|| root.as_ref().and_then(|r| r.channel_id.clone()));
-        let conv_id = msg.conversation_id.clone().or_else(|| root.as_ref().and_then(|r| r.conversation_id.clone()));
-        if let Some(c) = channel_id {
-            let label = match self.channel(&c).await? {
-                Some(ch) => format!("#{}", ch.name),
-                None => "#deleted".into(),
-            };
-            return Ok(json!({ "kind": "channel", "channelId": c, "label": label }));
-        }
-        if let Some(c) = conv_id {
-            return self.dm_location(&c, me).await;
-        }
-        Ok(json!({ "kind": "unknown", "label": "" }))
-    }
-
     /// `can_read` + `location` for a whole list, in at most three queries:
     /// message id -> (readable by `me`, where it lives).
     async fn places(&self, msgs: &[MessageRow], me: &MemberRow) -> ApiResult<HashMap<String, (bool, Value)>> {
@@ -1468,7 +1447,12 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             let code: Option<String> = sqlx::query_scalar("SELECT join_code FROM workspaces WHERE id = $1")
                 .bind(&a.workspace_id).fetch_optional(c.db).await?;
             let Some(code) = code else { return Err(ApiError::NotFound("Workspace not found".into())) };
+            // six characters: don't let anyone try them all
+            if crate::auth::JOIN_FAILURES.reached(uid, 20) {
+                return Err(bad("Too many attempts. Try again in 15 minutes."));
+            }
             if code != a.join_code.to_lowercase() {
+                crate::auth::JOIN_FAILURES.add(uid);
                 return Err(bad("Invalid join code."));
             }
             if c.member_lax(&a.workspace_id).await?.is_some() {
@@ -2754,6 +2738,11 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             if me.id != msg.member_id && !moderating {
                 return Err(forbidden());
             }
+            // someone taken out of a private channel can't change what it says
+            // (they may still delete their own message)
+            if name == "messages.update" && !c.can_read(&msg, &me).await? {
+                return Err(forbidden());
+            }
             // an edit can't sneak in an @channel where it's turned off
             if let (true, Some(b)) = (name == "messages.update", &a.body) {
                 if crate::perms::mentions_everyone(&delta_text(b)) && !crate::perms::mentions_everyone(&delta_text(&msg.body))
@@ -2772,6 +2761,12 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 .bind(&a.id).bind(&msg.body).bind(now_ms()).bind(&uid).bind(&msg.workspace_id)
                 .execute(&mut *tx).await?;
             if name == "messages.remove" {
+                // a thread's replies go with its first message: keep their text too
+                sqlx::query(
+                    "INSERT INTO message_edits (message_id, old_body, edited_at, edited_by, workspace_id)
+                     SELECT id, body, $2, $3, workspace_id FROM messages WHERE parent_message_id = $1",
+                )
+                .bind(&a.id).bind(now_ms()).bind(&uid).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM messages WHERE id = $1").bind(&a.id).execute(&mut *tx).await?;
             } else {
                 let body = a.body.ok_or_else(|| bad("body required"))?;
@@ -2883,7 +2878,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     return Err(bad("Reactions are turned off in this channel"));
                 }
                 let id = new_id();
-                sqlx::query("INSERT INTO reactions (id, created_at, workspace_id, message_id, member_id, value) VALUES ($1,$2,$3,$4,$5,$6)")
+                sqlx::query("INSERT INTO reactions (id, created_at, workspace_id, message_id, member_id, value) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                     .bind(&id).bind(now_ms()).bind(&msg.workspace_id).bind(&a.message_id).bind(&me.id).bind(&a.value)
                     .execute(c.db).await?;
                 id
@@ -3647,18 +3642,20 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                      SELECT id, 'd' FROM conversations WHERE workspace_id = $1 AND $2 IN (member_one_id, member_two_id))
                    SELECT t.id,
                           count(m.id) unread,
-                          count(m.id) FILTER (WHERE t.kind = 'd' OR ($3 <> '' AND lower(m.text) LIKE '%@' || $3 || '%')
+                          -- (most messages mention nobody: skip lower-casing those)
+                          count(m.id) FILTER (WHERE t.kind = 'd' OR (m.text LIKE '%@%' AND (
+                                                 ($3 <> '' AND lower(m.text) LIKE '%@' || $3 || '%')
                                               OR lower(m.text) LIKE '%@channel%' OR lower(m.text) LIKE '%@here%'
                                               OR EXISTS (SELECT 1 FROM user_group_members gm JOIN user_groups g ON g.id = gm.group_id
-                                                         WHERE gm.member_id = $2 AND lower(m.text) LIKE '%@' || g.handle || '%')) mentions,
+                                                         WHERE gm.member_id = $2 AND lower(m.text) LIKE '%@' || g.handle || '%')))) mentions,
                           max(m.created_at) last
                    FROM targets t
                    LEFT JOIN read_state rs ON rs.member_id = $2 AND rs.target_id = t.id
                    -- one indexed lookup per channel / DM (an OR join scans every message)
                    CROSS JOIN LATERAL (
-                     SELECT * FROM messages x WHERE x.channel_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $4)
+                     SELECT x.id, x.text, x.created_at FROM messages x WHERE x.channel_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $4)
                      UNION ALL
-                     SELECT * FROM messages x WHERE x.conversation_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $4)) m
+                     SELECT x.id, x.text, x.created_at FROM messages x WHERE x.conversation_id = t.id AND x.parent_message_id IS NULL AND x.member_id <> $2 AND x.created_at > coalesce(rs.last_read_at, $4)) m
                    GROUP BY t.id"#,
             )
             .bind(&a.workspace_id).bind(&me.id).bind(&first).bind(me.created_at)
@@ -3698,6 +3695,8 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             ))
             .bind(&a.workspace_id).bind(&me.id).bind(me.created_at)
             .fetch_all(c.db).await?;
+            let places = c.places(&rows, &me).await?;
+            let mut shown = c.populate_map(rows.clone()).await?;
             // group by channel / DM, keeping each group's newest time for ordering
             let mut order: Vec<String> = vec![];
             let mut groups: HashMap<String, Vec<MessageRow>> = HashMap::new();
@@ -3712,17 +3711,16 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
             for key in order {
                 let msgs = groups.remove(&key).unwrap_or_default();
                 let Some(first) = msgs.first() else { continue };
-                let loc = c.location(first, &me.id).await?;
                 let newest = msgs.last().map(|m| m.created_at).unwrap_or(0);
                 out.push((newest, json!({
                     "targetId": key,
                     "channelId": first.channel_id,
                     "conversationId": first.conversation_id,
-                    "location": loc,
-                    "messages": c.populate(msgs).await?,
+                    "location": places.get(&first.id).map(|p| &p.1),
+                    "messages": msgs.iter().filter_map(|m| shown.remove(&m.id)).collect::<Vec<_>>(),
                 })));
             }
-            out.sort_by(|a, b| b.0.cmp(&a.0));
+            out.sort_by_key(|(newest, _)| std::cmp::Reverse(*newest));
             q(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
         }
         "unread.markRead" => {
@@ -4132,12 +4130,13 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 conversation_id: Option<String>,
                 parent_message_id: Option<String>,
                 send_at: i64,
+                error: Option<String>,
                 channel_name: Option<String>,
                 other_member: Option<String>,
                 other_name: Option<String>,
             }
             let rows: Vec<SchedRow> = sqlx::query_as(
-                r#"SELECT s.id, s.body, s.image, s.channel_id, s.conversation_id, s.parent_message_id, s.send_at,
+                r#"SELECT s.id, s.body, s.image, s.channel_id, s.conversation_id, s.parent_message_id, s.send_at, s.error,
                           ch.name channel_name,
                           CASE WHEN cv.member_one_id = s.member_id THEN cv.member_two_id ELSE cv.member_one_id END other_member,
                           u.name other_name
@@ -4154,7 +4153,7 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                 .map(|r| {
                     json!({
                         "_id": r.id, "body": r.body, "hasFile": r.image.is_some(), "channelId": r.channel_id,
-                        "conversationId": r.conversation_id, "parentMessageId": r.parent_message_id, "sendAt": r.send_at,
+                        "conversationId": r.conversation_id, "parentMessageId": r.parent_message_id, "sendAt": r.send_at, "error": r.error,
                         "channelName": r.channel_name, "memberId": r.other_member, "memberName": r.other_name,
                     })
                 })
@@ -4174,21 +4173,23 @@ async fn dispatch(c: &Ctx<'_>, name: &str, a: Value) -> ApiResult<Out> {
                     sqlx::query("DELETE FROM scheduled_messages WHERE id = $1").bind(&a.id).execute(c.db).await?;
                 }
                 "scheduled.sendNow" => {
-                    sqlx::query("UPDATE scheduled_messages SET send_at = 0 WHERE id = $1").bind(&a.id).execute(c.db).await?;
+                    sqlx::query("UPDATE scheduled_messages SET send_at = 0, error = NULL WHERE id = $1").bind(&a.id).execute(c.db).await?;
                     c.st.scheduler_kick.notify_one();
                 }
                 _ => {
                     let now = now_ms();
-                    if let Some(t) = a.send_at {
-                        if t < now + 30_000 || t > now + 120 * 24 * 3600 * 1000 {
-                            return Err(bad("Pick a time between 1 minute and 120 days from now"));
-                        }
-                        sqlx::query("UPDATE scheduled_messages SET send_at = $2 WHERE id = $1").bind(&a.id).bind(t).execute(c.db).await?;
+                    if a.send_at.is_some_and(|t| t < now + 30_000 || t > now + 120 * 24 * 3600 * 1000) {
+                        return Err(bad("Pick a time between 1 minute and 120 days from now"));
                     }
                     if let Some(b) = &a.body {
                         valid_body(b)?;
-                        sqlx::query("UPDATE scheduled_messages SET body = $2 WHERE id = $1").bind(&a.id).bind(b).execute(c.db).await?;
                     }
+                    // a new time gives a message that failed another try
+                    sqlx::query(
+                        "UPDATE scheduled_messages SET send_at = coalesce($2, send_at), body = coalesce($3, body),
+                                error = CASE WHEN $2::bigint IS NULL THEN error END WHERE id = $1",
+                    )
+                    .bind(&a.id).bind(a.send_at).bind(&a.body).execute(c.db).await?;
                 }
             }
             Ok(Out { extra: vec![uid], ..m(&a.id, &ws)? })
@@ -4456,6 +4457,7 @@ async fn ring_huddle(c: &Ctx<'_>, me: &str, hid: &str, ws: &str, channel: Option
 }
 
 async fn leave_huddles(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, member_id: &str) -> ApiResult<()> {
+    crate::realtime::lock_huddles(tx).await?;
     sqlx::query("DELETE FROM huddle_participants WHERE member_id = $1").bind(member_id).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM huddles h WHERE NOT EXISTS (SELECT 1 FROM huddle_participants p WHERE p.huddle_id = h.id)")
         .execute(&mut **tx).await?;
@@ -4570,11 +4572,43 @@ pub fn spawn_scheduler(st: AppState) {
     });
 }
 
+/// Page that shows a message in its thread, as `user_id` sees it.
+async fn message_link(db: &PgPool, ws: &str, user_id: &str, message_id: &str) -> Result<Option<String>, sqlx::Error> {
+    type Place = (Option<String>, Option<String>, Option<String>);
+    // a reply only names its thread: the channel / DM is on the first message
+    let place: Option<Place> = sqlx::query_as(
+        "SELECT coalesce(m.channel_id, p.channel_id), coalesce(m.conversation_id, p.conversation_id), m.parent_message_id
+           FROM messages m LEFT JOIN messages p ON p.id = m.parent_message_id WHERE m.id = $1",
+    )
+    .bind(message_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((channel, conversation, parent)) = place else { return Ok(None) };
+    let root = parent.as_deref().unwrap_or(message_id);
+    if let Some(ch) = channel {
+        return Ok(Some(format!("/workspace/{ws}/channel/{ch}?parentMessageId={root}")));
+    }
+    // DM: open it from the other person's page
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT CASE WHEN c.member_one_id = m.id THEN c.member_two_id ELSE c.member_one_id END
+         FROM conversations c JOIN members m ON m.user_id = $2 AND m.workspace_id = c.workspace_id WHERE c.id = $1",
+    )
+    .bind(&conversation)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(other.map(|o| format!("/workspace/{ws}/member/{o}?parentMessageId={root}")))
+}
+
 async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
     let now = now_ms();
     // claim due messages (DELETE ... RETURNING: each one is sent by one instance only)
     #[derive(FromRow)]
     struct DueRow {
+        id: String,
+        created_at: i64,
+        member_id: String,
+        send_at: i64,
         user_id: String,
         workspace_id: String,
         body: String,
@@ -4585,8 +4619,8 @@ async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
     }
     let due: Vec<DueRow> = sqlx::query_as(
         "DELETE FROM scheduled_messages WHERE id IN
-           (SELECT id FROM scheduled_messages WHERE send_at <= $1 ORDER BY send_at LIMIT 50 FOR UPDATE SKIP LOCKED)
-         RETURNING user_id, workspace_id, body, image, channel_id, conversation_id, parent_message_id",
+           (SELECT id FROM scheduled_messages WHERE send_at <= $1 AND error IS NULL ORDER BY send_at LIMIT 50 FOR UPDATE SKIP LOCKED)
+         RETURNING id, created_at, member_id, send_at, user_id, workspace_id, body, image, channel_id, conversation_id, parent_message_id",
     )
     .bind(now)
     .fetch_all(&st.db)
@@ -4598,12 +4632,24 @@ async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
         });
         if let Err(e) = run_as(st, &s.user_id, "messages.create", args).await {
             tracing::warn!("scheduled message not sent: {e}");
+            // keep what they wrote, with the reason (Drafts & sent > Scheduled)
+            let kept = sqlx::query(
+                "INSERT INTO scheduled_messages (id, created_at, workspace_id, member_id, user_id, body, image, channel_id, conversation_id, parent_message_id, send_at, error)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+            )
+            .bind(&s.id).bind(s.created_at).bind(&s.workspace_id).bind(&s.member_id).bind(&s.user_id).bind(&s.body).bind(&s.image)
+            .bind(&s.channel_id).bind(&s.conversation_id).bind(&s.parent_message_id)
+            .bind(if s.send_at == 0 { now } else { s.send_at }).bind(e.to_string())
+            .execute(&st.db).await;
+            if let Err(e) = kept {
+                tracing::error!("scheduled message {} could not be kept: {e}", s.id);
+            }
             st.hub
                 .publish_direct(
                     &st.db,
                     std::slice::from_ref(&s.user_id),
                     json!({ "type": "notify", "title": "Scheduled message not sent", "body": e.to_string(),
-                            "url": format!("/workspace/{}/drafts", s.workspace_id) }),
+                            "url": format!("/workspace/{}/drafts?tab=scheduled", s.workspace_id) }),
                 )
                 .await;
             st.hub.publish(&st.db, &s.workspace_id, std::slice::from_ref(&s.user_id), None).await;
@@ -4626,35 +4672,15 @@ async fn scheduler_tick(st: &AppState) -> ApiResult<()> {
     .fetch_all(&st.db)
     .await?;
     for r in fired {
-        let mut url = format!("/workspace/{}/later", r.workspace_id);
-        if let Some(mid) = &r.message_id {
-            type Loc = (Option<String>, Option<String>, Option<String>);
-            let loc: Option<Loc> = sqlx::query_as(
-                "SELECT channel_id, conversation_id, parent_message_id FROM messages WHERE id = $1",
-            )
-            .bind(mid)
-            .fetch_optional(&st.db)
-            .await?;
-            if let Some((ch, cv, parent)) = loc {
-                let root = parent.unwrap_or_else(|| mid.clone());
-                if let Some(ch) = ch {
-                    url = format!("/workspace/{}/channel/{ch}?parentMessageId={root}", r.workspace_id);
-                } else if let Some(cv) = cv {
-                    // DM: open it from the other person's page
-                    let other: Option<String> = sqlx::query_scalar(
-                        "SELECT CASE WHEN c.member_one_id = m.id THEN c.member_two_id ELSE c.member_one_id END
-                         FROM conversations c JOIN members m ON m.user_id = $2 AND m.workspace_id = c.workspace_id WHERE c.id = $1",
-                    )
-                    .bind(&cv)
-                    .bind(&r.user_id)
-                    .fetch_optional(&st.db)
-                    .await?;
-                    if let Some(o) = other {
-                        url = format!("/workspace/{}/member/{o}?parentMessageId={root}", r.workspace_id);
-                    }
-                }
-            }
-        }
+        // these are claimed already: a failed lookup costs the link, not the reminder
+        let link = match &r.message_id {
+            Some(mid) => message_link(&st.db, &r.workspace_id, &r.user_id, mid).await.unwrap_or_else(|e| {
+                tracing::warn!("reminder link: {e}");
+                None
+            }),
+            None => None,
+        };
+        let url = link.unwrap_or_else(|| format!("/workspace/{}/later", r.workspace_id));
         st.hub
             .publish_direct(
                 &st.db,

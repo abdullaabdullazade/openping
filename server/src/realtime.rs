@@ -867,11 +867,11 @@ pub async fn ws_handler(
     if !st.cfg.allowed_origins.iter().any(|o| o == origin) {
         return Err(ApiError::Forbidden("Origin not allowed".into()));
     }
-    let Some(uid) = auth::verify(&st, &q.ticket, "ws") else {
+    let Some((uid, session_iat)) = auth::verify_ws(&st, &q.ticket) else {
         return Err(ApiError::Unauthorized);
     };
     let deltas = deltas_enabled() && q.caps.as_deref().is_some_and(|c| c.split(',').any(|x| x.trim() == "delta"));
-    Ok(ws.on_upgrade(move |socket| run(st, uid, deltas, socket)))
+    Ok(ws.on_upgrade(move |socket| run(st, uid, session_iat, deltas, socket)))
 }
 
 pub const ONLINE_WINDOW_MS: i64 = 70_000;
@@ -910,7 +910,7 @@ async fn touch_presence(db: &PgPool, conn: &str, uid: &str) {
     .execute(db).await;
 }
 
-async fn run(st: AppState, uid: String, deltas: bool, socket: WebSocket) {
+async fn run(st: AppState, uid: String, session_iat: i64, deltas: bool, socket: WebSocket) {
     let (id, mut rx) = st.hub.register(&uid, deltas).await;
     let conn = new_id();
     let was_online = online(&st.db, &uid).await;
@@ -927,19 +927,23 @@ async fn run(st: AppState, uid: String, deltas: bool, socket: WebSocket) {
                 if sink.send(Message::Text(msg.into())).await.is_err() { break; }
             }
             _ = ping.tick() => {
+                // the socket ends with its session (signed out elsewhere,
+                // deactivated, expired): it carries message previews
+                if matches!(auth::session_alive(&st, &uid, session_iat).await, Ok(false)) {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
                 touch_presence(&st.db, &conn, &uid).await;
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(Message::Text(t))) => {
-                    // typing indicator, at most one event per 2s per connection
-                    if now_ms() - last_typing > 2000 {
-                        last_typing = now_ms();
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                            if v["type"] == "typing" {
-                                typing(&st, &uid, &v).await;
-                            }
+                // typing indicator, at most one event per 2s per connection
+                Some(Ok(Message::Text(t))) if now_ms() - last_typing > 2000 => {
+                    last_typing = now_ms();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                        if v["type"] == "typing" {
+                            typing(&st, &uid, &v).await;
                         }
                     }
                 }
@@ -992,9 +996,7 @@ pub fn spawn_huddle_sweeper(st: AppState) {
             if gone.is_empty() {
                 continue;
             }
-            let _ = sqlx::query("DELETE FROM huddles h WHERE NOT EXISTS (SELECT 1 FROM huddle_participants p WHERE p.huddle_id = h.id)")
-                .execute(&st.db)
-                .await;
+            drop_empty_huddles(&st.db).await;
             let mut wss: Vec<String> = gone.into_iter().map(|(_, ws)| ws).collect();
             wss.sort();
             wss.dedup();
@@ -1003,6 +1005,28 @@ pub fn spawn_huddle_sweeper(st: AppState) {
             }
         }
     });
+}
+
+/// Everything that creates or removes huddles holds this lock until it commits:
+/// two people starting one at once must land in the same room, and an empty
+/// one must not be removed while someone joins it.
+pub async fn lock_huddles(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(crate::cluster::lock_key("huddles")).execute(conn).await.map(|_| ())
+}
+
+async fn drop_empty_huddles(db: &PgPool) {
+    let res: Result<(), sqlx::Error> = async {
+        let mut tx = db.begin().await?;
+        lock_huddles(&mut tx).await?;
+        sqlx::query("DELETE FROM huddles h WHERE NOT EXISTS (SELECT 1 FROM huddle_participants p WHERE p.huddle_id = h.id)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = res {
+        tracing::error!("removing empty huddles failed: {e}");
+    }
 }
 
 async fn drop_from_huddles_if_gone(st: &AppState, uid: &str) {
@@ -1033,9 +1057,7 @@ async fn drop_from_huddles_if_gone(st: &AppState, uid: &str) {
     if left.is_empty() {
         return;
     }
-    let _ = sqlx::query("DELETE FROM huddles h WHERE NOT EXISTS (SELECT 1 FROM huddle_participants p WHERE p.huddle_id = h.id)")
-        .execute(&st.db)
-        .await;
+    drop_empty_huddles(&st.db).await;
     for ws in left {
         st.hub.publish(&st.db, &ws, &[], None).await;
     }

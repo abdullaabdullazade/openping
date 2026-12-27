@@ -351,6 +351,7 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
 impl S3 {
     /// Signed request. `payload` is the hex SHA-256 of `body`; `headers` are
     /// sent unsigned (Range, Content-Length).
+    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         http: &reqwest::Client,

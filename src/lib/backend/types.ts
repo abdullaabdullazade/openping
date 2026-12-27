@@ -152,6 +152,8 @@ export interface ScheduledView {
   conversationId?: Id<"conversations"> | null;
   parentMessageId?: Id<"messages"> | null;
   sendAt: number;
+  /** why it could not be sent (it waits for a new time or "Send now") */
+  error?: string | null;
   channelName?: string | null;
   /** the other person, for DMs */
   memberId?: Id<"members"> | null;

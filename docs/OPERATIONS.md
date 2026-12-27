@@ -262,6 +262,12 @@ balancer; there is nothing to switch on. Example with two nodes and nginx:
   a local `UPLOAD_DIR` exists on one node only), and `TRUSTED_PROXIES` set to
   the load balancer's address so audit logs and IP allowlists see the real
   client IP. Optional `CLUSTER_NODE_ID` names a node in logs.
+- Don't let people reach the Next.js port (4100) directly in production: it
+  passes on whatever `X-Forwarded-For` a browser sends, so a made-up address
+  would reach the audit log, IP allowlists and the sign-in limit. Put a proxy
+  in front that overwrites the header, as `infra/nginx-ha.conf` does.
+- Wrong passwords are limited per node: 10 in 15 minutes for one account from
+  one address, 100 for one account, 300 for one address.
 - Postgres is the one shared component: make it highly available itself
   (Patroni / your org's managed cluster; see "Postgres HA" below). Each node
   uses its pool plus a few extra direct connections (listener, job locks).

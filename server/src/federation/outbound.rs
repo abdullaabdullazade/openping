@@ -14,7 +14,7 @@ use sqlx::FromRow;
 use super::{classification_blocked, crypto, get, inbound, EVENTS_PATH};
 use crate::{auth::audit_at, util::now_ms, AppState};
 
-const LOCK_KEY: i64 = 0x05_FED_0001;
+const LOCK_KEY: i64 = 0x5FED_0001;
 const MAX_BACKOFF_MS: i64 = 10 * 60 * 1000;
 /// events sent per share per tick before giving others a turn
 const BATCH: usize = 100;

@@ -19,7 +19,7 @@ export const ScheduledBanner = ({
 }) => {
   const list = useQuery(api.scheduled.list, { workspaceId });
   const n = (list ?? []).filter(
-    (s) => !s.parentMessageId && (channelId ? s.channelId === channelId : s.conversationId === conversationId)
+    (s) => !s.error && !s.parentMessageId && (channelId ? s.channelId === channelId : s.conversationId === conversationId)
   ).length;
   if (!n) return null;
   return (

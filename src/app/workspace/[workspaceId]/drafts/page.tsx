@@ -147,7 +147,8 @@ function Scheduled({ items }: { items: ScheduledView[] | undefined }) {
         return (
           <div key={s._id} className="group relative border-b">
             <p className="flex items-center gap-1.5 px-5 pt-3 text-[13px] text-[#616061]">
-              <Clock className="size-3.5" /> Send {describeTime(s.sendAt)}
+              <Clock className="size-3.5" />
+              {s.error ? <span className="text-[#e01e5a]">Not sent: {s.error}</span> : <>Send {describeTime(s.sendAt)}</>}
               {s.parentMessageId && <span>· in a thread</span>}
             </p>
             <MessageCard

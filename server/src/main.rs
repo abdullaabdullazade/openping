@@ -1,6 +1,9 @@
 //! OpenPing server: REST/RPC API, realtime WebSocket, file storage and
 //! LiveKit token issuing. Everything runs on-prem.
 
+// rows of a query are read as tuples
+#![allow(clippy::type_complexity)]
+
 mod auth;
 mod av;
 mod cluster;

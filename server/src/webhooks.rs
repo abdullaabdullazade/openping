@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    realtime::{Change, Part, Scope, To},
     util::{delta_text, new_id, now_ms},
     AppState,
 };
@@ -130,12 +131,13 @@ pub async fn post(
     if archived {
         return (StatusCode::GONE, "channel_is_archived");
     }
+    let id = new_id();
     let body = mrkdwn_to_delta(text).to_string();
     let now = now_ms();
     let res = sqlx::query(
         "INSERT INTO messages (id, created_at, body, member_id, workspace_id, channel_id, text, app_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
     )
-    .bind(new_id()).bind(now).bind(&body).bind(&by).bind(&ws).bind(&channel).bind(delta_text(&body)).bind(&name)
+    .bind(&id).bind(now).bind(&body).bind(&by).bind(&ws).bind(&channel).bind(delta_text(&body)).bind(&name)
     .execute(&st.db)
     .await;
     if let Err(e) = res {
@@ -143,7 +145,19 @@ pub async fn post(
         return (StatusCode::INTERNAL_SERVER_ERROR, "error");
     }
     let _ = sqlx::query("UPDATE webhooks SET last_used_at = $2 WHERE id = $1").bind(&hook_id).bind(now).execute(&st.db).await;
-    st.hub.publish(&st.db, &ws, &[], None).await;
+    // only the queries a new message changes, for people who can see the channel
+    let mut readers = vec!["messages.get", "messages.getById", "search.messages"];
+    if delta_text(&body).contains('@') {
+        readers.push("activity.get");
+    }
+    let members: Vec<&str> = readers.iter().copied().chain(["unread.get", "unread.messages", "channels.get"]).collect();
+    let change = Change {
+        ws,
+        scope: Some(Scope { channel_id: Some(channel.clone()), message_id: Some(id), ..Default::default() }),
+        parts: vec![Part::new(To::Channel(channel.clone()), &members), Part::new(To::Readers(channel), &readers)],
+        ..Default::default()
+    };
+    st.hub.publish_change(&st.db, &change).await;
     (StatusCode::OK, "ok")
 }
 
